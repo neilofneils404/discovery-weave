@@ -59,23 +59,26 @@ class Invalid(ValueError):
     """Input does not conform to this reader's supported representation."""
 
 
-def decode(data: bytes, *, control=False) -> str:
-    """BOM UTF-8/16/32, otherwise strict UTF-8 then Windows-1252. No NULs."""
-    for mark, codec in (
-        (codecs.BOM_UTF32_BE, "utf-32"),
-        (codecs.BOM_UTF32_LE, "utf-32"),
-        (codecs.BOM_UTF16_LE, "utf-16"),
-        (codecs.BOM_UTF16_BE, "utf-16"),
-        (codecs.BOM_UTF8, "utf-8-sig"),
-    ):
-        if data.startswith(mark):
-            text = data.decode(codec)
-            break
+def decode(data: bytes, *, control=False, encoding: str | None = None) -> str:
+    """Decode text with an explicit codec, or BOM UTF-8/16/32 then UTF-8/CP1252. No NULs."""
+    if encoding is not None:
+        text = data.decode(encoding)
     else:
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            text = data.decode("cp1252")
+        for mark, codec in (
+            (codecs.BOM_UTF32_BE, "utf-32"),
+            (codecs.BOM_UTF32_LE, "utf-32"),
+            (codecs.BOM_UTF16_LE, "utf-16"),
+            (codecs.BOM_UTF16_BE, "utf-16"),
+            (codecs.BOM_UTF8, "utf-8-sig"),
+        ):
+            if data.startswith(mark):
+                text = data.decode(codec)
+                break
+        else:
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                text = data.decode("cp1252")
     # Do not launder arbitrary binary files through the single-byte fallback.
     forbidden = (
         r"[\x00-\x08\x0b\x0e-\x13\x15-\x1f]" if control else r"[\x00-\x08\x0b\x0e-\x1f]"

@@ -19,6 +19,13 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from . import _extract as ex
+from .dialects import (
+    DEFAULT_FIELDS,
+    DialectError,
+    LoadDialect,
+    clean_header,
+    resolve_dialect,
+)
 
 
 class IntakeError(ValueError):
@@ -274,9 +281,17 @@ class _Frozen:
         if self.control_rows > self.limits.max_control_rows:
             raise IntakeError(_LIMIT)
 
-    def reference(self, loadpath, raw):
-        """Look up exactly one inventory file, relative to production root or control parent."""
+    def reference(self, loadpath, raw, *, strip_prefixes=(), extra_roots=()):
+        """Look up exactly one inventory file with optional dialect prefix/root scoping."""
         value = raw.replace("\\", "/")
+        for prefix in strip_prefixes:
+            if prefix.endswith("/"):
+                if value.startswith(prefix):
+                    value = value[len(prefix) :]
+                    break
+            elif value.startswith(prefix + "/"):
+                value = value[len(prefix) + 1 :]
+                break
         if (
             not value
             or value.startswith("/")
@@ -289,6 +304,10 @@ class _Frozen:
         if not parts or len(parts) > self.limits.max_depth + 1:
             return None
         candidates = {parts, loadpath[:-1] + parts}
+        for root_parts in extra_roots:
+            joined = root_parts + parts
+            if len(joined) <= self.limits.max_depth + 1:
+                candidates.add(joined)
         present = [p for p in candidates if p in self.files]
         for p in candidates:
             if p in self.dirs or any(
@@ -298,59 +317,29 @@ class _Frozen:
         return present[0] if len(present) == 1 else None
 
 
-def _clean_header(value):
-    return re.sub(r"[\s_.-]+", "", value.strip().upper())
-
-
-_FIELDS = {
-    "doc_id": ("DOCID", "DOCUMENTID", "CONTROLNUMBER", "CONTROLID"),
-    "bates_start": (
-        "BEGBATES",
-        "BEGINBATES",
-        "BATESBEGIN",
-        "BATESSTART",
-        "BEGDOC",
-        "BEGINDOC",
-    ),
-    "bates_end": ("ENDBATES", "BATESEND", "ENDDOC"),
-    "title": ("TITLE", "DOCUMENTTITLE", "FILENAME", "ORIGINALFILENAME", "SUBJECT"),
-    "custodian": ("CUSTODIAN", "CUSTODIANNAME"),
-    "path": (
-        "TEXTPATH",
-        "OCRPATH",
-        "EXTRACTEDTEXTPATH",
-        "TEXTFILEPATH",
-        "FULLTEXTPATH",
-    ),
-    "inline": (
-        "TEXT",
-        "INLINETEXT",
-        "BODYTEXT",
-        "TEXTCONTENT",
-        "FULLTEXT",
-        "DOCUMENTTEXT",
-        "OCRTEXT",
-    ),
-    "native": ("NATIVEPATH", "NATIVELINK", "NATIVEFILEPATH"),
-    "parent": ("PARENT", "PARENTID", "PARENTDOCID", "PARENTBATES"),
-    "family_id": ("FAMILYID", "GROUPID"),
-    "family_start": ("BEGATTACH", "BEGINATTACH", "FAMILYSTART"),
-    "family_end": ("ENDATTACH", "FAMILYEND"),
-}
+_clean_header = clean_header
+_FIELDS = DEFAULT_FIELDS
 _ROLES = {alias: role for role, names in _FIELDS.items() for alias in names}
 
 
-def _header(cols, mode):
-    names = [_clean_header(h) for h in cols]
+def _header(cols, mode, dialect: LoadDialect | None = None):
+    active = dialect if dialect is not None else resolve_dialect()
+    names = [clean_header(h) for h in cols]
     if not all(names) or len(set(names)) != len(names):
         raise IntakeError(_SCHEMA)
+    role_map = active.role_lookup()
+    ambiguous = set(active.ambiguous_text_headers)
     roles = {}
     for i, name in enumerate(names):
-        role = _ROLES.get(name)
-        if name == "EXTRACTEDTEXT":
+        role = role_map.get(name)
+        if name in ambiguous:
             if mode is None:
+                if name == "EXTRACTEDTEXT":
+                    raise IntakeError(
+                        "The Extracted Text column requires text_mode='path' or 'inline'."
+                    )
                 raise IntakeError(
-                    "The Extracted Text column requires text_mode='path' or 'inline'."
+                    "An ambiguous DAT text column requires text_mode='path' or 'inline'."
                 )
             role = mode
         if role:
@@ -363,16 +352,23 @@ def _header(cols, mode):
     return roles
 
 
-def _load_dat(tree, path, text, mode):
-    first = re.split(r"[\r\n]", text, maxsplit=1)[0]
-    delim = (
-        "\x14"
-        if "\x14" in first or first.startswith("þ")
-        else "\t"
-        if "\t" in first
-        else ","
-    )
-    quote = "þ" if delim == "\x14" else '"'
+def _load_dat(tree, path, text, mode, dialect: LoadDialect | None = None):
+    active = dialect if dialect is not None else resolve_dialect()
+    if active.dat_delimiter is not None:
+        delim = active.dat_delimiter
+    else:
+        first = re.split(r"[\r\n]", text, maxsplit=1)[0]
+        delim = (
+            "\x14"
+            if "\x14" in first or first.startswith("þ")
+            else "\t"
+            if "\t" in first
+            else ","
+        )
+    if active.dat_quote is not None:
+        quote = active.dat_quote
+    else:
+        quote = "þ" if delim == "\x14" else '"'
     row_cap = (
         tree.limits.max_control_rows + 1
         if tree.limits.max_control_rows > MAX_CONTROL_ROWS
@@ -382,9 +378,14 @@ def _load_dat(tree, path, text, mode):
     header = next(data, None)
     if header is None:
         raise IntakeError(_SCHEMA)
-    roles = _header(header, mode)
+    roles = _header(header, mode, active)
     records = []
     keys = set()
+    newline_token = (
+        active.inline_newline
+        if active.inline_newline is not None
+        else ("®" if delim == "\x14" else "")
+    )
     for row in data:
         if row == [""]:
             continue
@@ -409,9 +410,9 @@ def _load_dat(tree, path, text, mode):
         if key in keys:
             raise IntakeError(_SCHEMA)
         keys.add(key)
-        if delim == "\x14" and "inline" in fields:
-            # The Concordance embedded return character applies to body, not identifiers.
-            fields["inline"] = fields["inline"].replace("®", "\n")
+        if newline_token and "inline" in fields:
+            # Embedded newline markers apply to body text, not identifiers.
+            fields["inline"] = fields["inline"].replace(newline_token, "\n")
         records.append((path, key, fields))
     return records
 
@@ -451,19 +452,240 @@ def _load_opt(tree, path, text):
     return groups
 
 
-def _controls(tree, mode):
+def _load_lfp(tree, path, text):
+    groups = []
+    current = []
+    row_cap = (
+        tree.limits.max_control_rows
+        if tree.limits.max_control_rows > MAX_CONTROL_ROWS
+        else None
+    )
+    for row in ex.rows(text, ",", max_rows=row_cap):
+        if row == [""]:
+            continue
+        tree.count_row()
+        if any(len(v) > 4096 or "\n" in v or "\r" in v for v in row):
+            raise IntakeError(_SCHEMA)
+        directive = row[0].strip().upper()
+        if not directive:
+            raise IntakeError(_SCHEMA)
+        if directive != "IM":
+            continue
+        if len(row) < 5 or len(row) > 8:
+            raise IntakeError(_SCHEMA)
+        ident = row[1].strip()
+        boundary = row[2].strip().upper()
+        offset = row[3].strip()
+        raw_ref = row[4].strip()
+        if (
+            not ident
+            or not raw_ref
+            or boundary not in ("D", "C", "")
+            or (offset and not re.fullmatch(r"[0-9]{1,12}", offset))
+        ):
+            raise IntakeError(_SCHEMA)
+        if raw_ref.startswith("@"):
+            segs = raw_ref[1:].split(";")
+            if len(segs) < 2 or not segs[0].strip():
+                raise IntakeError(_SCHEMA)
+            rest = segs[1:]
+            if len(rest) >= 2 and (
+                not rest[-1].strip() or re.fullmatch(r"[0-9]{1,3}", rest[-1].strip())
+            ):
+                rest = rest[:-1]
+            if not (1 <= len(rest) <= 2):
+                raise IntakeError(_SCHEMA)
+            if len(rest) == 1:
+                file_seg = rest[0].strip()
+                if not file_seg:
+                    raise IntakeError(_SCHEMA)
+                image = file_seg
+            else:
+                folder_seg, file_seg = rest[0].strip(), rest[1].strip()
+                if not file_seg:
+                    raise IntakeError(_SCHEMA)
+                folder_clean = folder_seg.replace("\\", "/").strip("/")
+                image = f"{folder_clean}/{file_seg}" if folder_clean else file_seg
+        else:
+            if ";" in raw_ref:
+                raise IntakeError(_SCHEMA)
+            image = raw_ref
+        if boundary:
+            if current:
+                groups.append((path, current, None))
+            current = []
+        elif not current:
+            raise IntakeError(_SCHEMA)
+        current.append((ident, image))
+    if current:
+        groups.append((path, current, None))
+    return groups
+
+
+def _load_delimited_pages(tree, path, text, dialect: LoadDialect):
+    groups = []
+    current = []
+    expected = None
+    current_doc = None
+    seen_docs = set()
+    row_cap = (
+        tree.limits.max_control_rows + 1
+        if tree.limits.max_control_rows > MAX_CONTROL_ROWS
+        else None
+    )
+    data = iter(
+        ex.rows(
+            text,
+            dialect.page_delimiter,
+            dialect.page_quote,
+            max_rows=row_cap,
+        )
+    )
+    roles = None
+    header_len = None
+    if dialect.page_has_header:
+        header = next(data, None)
+        while header == [""]:
+            header = next(data, None)
+        if header is None:
+            raise IntakeError(_SCHEMA)
+        names = [clean_header(h) for h in header]
+        if not all(names) or len(set(names)) != len(names):
+            raise IntakeError(_SCHEMA)
+        role_map = dialect.page_role_lookup()
+        roles = {}
+        for i, name in enumerate(names):
+            role = role_map.get(name)
+            if role:
+                if role in roles:
+                    raise IntakeError(_SCHEMA)
+                roles[role] = i
+        if "image" not in roles or ("page_id" not in roles and "doc_id" not in roles):
+            raise IntakeError(_SCHEMA)
+        if "marker" not in roles and "doc_id" not in roles:
+            raise IntakeError(_SCHEMA)
+        header_len = len(header)
+
+    for row in data:
+        if row == [""]:
+            continue
+        tree.count_row()
+        if any(len(v) > 4096 or "\n" in v or "\r" in v for v in row):
+            raise IntakeError(_SCHEMA)
+        if dialect.page_has_header:
+            if len(row) != header_len:
+                raise IntakeError(_SCHEMA)
+            active_roles = roles
+        else:
+            if len(row) < 3 or len(row) > 4:
+                raise IntakeError(_SCHEMA)
+            active_roles = {"page_id": 0, "image": 1, "marker": 2}
+            if len(row) == 4:
+                active_roles["page_count"] = 3
+
+        doc_id = (
+            row[active_roles["doc_id"]].strip() if "doc_id" in active_roles else ""
+        )
+        page_id = (
+            row[active_roles["page_id"]].strip() if "page_id" in active_roles else ""
+        )
+        ident = page_id or doc_id
+        image = row[active_roles["image"]].strip()
+        if not ident or not image:
+            raise IntakeError(_SCHEMA)
+
+        count_raw = (
+            row[active_roles["page_count"]].strip()
+            if "page_count" in active_roles
+            else ""
+        )
+        if count_raw:
+            if not re.fullmatch(r"[0-9]{1,7}", count_raw) or int(count_raw) < 1:
+                raise IntakeError(_SCHEMA)
+            row_count = int(count_raw)
+        else:
+            row_count = None
+
+        if "marker" in active_roles:
+            marker_raw = row[active_roles["marker"]].strip().upper()
+            if marker_raw in ("Y", "YES", "D", "C", "1", "TRUE"):
+                if current:
+                    groups.append((path, current, expected))
+                current = []
+                expected = row_count
+                current_doc = doc_id or None
+                if current_doc is not None:
+                    if current_doc in seen_docs:
+                        raise IntakeError(_SCHEMA)
+                    seen_docs.add(current_doc)
+            elif marker_raw in ("", "N", "NO", "0", "FALSE"):
+                if not current:
+                    raise IntakeError(_SCHEMA)
+                if doc_id and current_doc and doc_id != current_doc:
+                    raise IntakeError(_SCHEMA)
+                if row_count is not None and (
+                    expected is None or row_count != expected
+                ):
+                    raise IntakeError(_SCHEMA)
+            else:
+                raise IntakeError(_SCHEMA)
+        else:
+            if not doc_id:
+                raise IntakeError(_SCHEMA)
+            if doc_id != current_doc:
+                if doc_id in seen_docs:
+                    raise IntakeError(_SCHEMA)
+                if current:
+                    groups.append((path, current, expected))
+                current = []
+                current_doc = doc_id
+                seen_docs.add(doc_id)
+                expected = row_count
+            elif row_count is not None and (expected is None or row_count != expected):
+                raise IntakeError(_SCHEMA)
+        current.append((ident, image))
+
+    if current:
+        groups.append((path, current, expected))
+    return groups
+
+
+def _controls(tree, mode, dialect: LoadDialect | None = None):
+    active = dialect if dialect is not None else resolve_dialect()
     records = []
     groups = []
+    control_paths = set()
+    found_rel = set()
     for path in sorted(tree.files):
-        suffix = PurePosixPath(path[-1]).suffix.lower()
-        if suffix not in (".dat", ".opt"):
+        rel = "/".join(path)
+        is_dat = active.is_dat_path(rel)
+        is_page = active.is_page_path(rel)
+        if not is_dat and not is_page:
             continue
+        if is_dat and is_page:
+            raise IntakeError(_SCHEMA)
+        control_paths.add(path)
+        found_rel.add(rel)
         try:
-            text = ex.decode(tree.read(path, control=True), control=True)
-            if suffix == ".dat":
-                records.extend(_load_dat(tree, path, text, mode))
+            if is_dat:
+                text = ex.decode(
+                    tree.read(path, control=True),
+                    control=True,
+                    encoding=active.dat_encoding,
+                )
+                records.extend(_load_dat(tree, path, text, mode, active))
             else:
-                groups.extend(_load_opt(tree, path, text))
+                text = ex.decode(
+                    tree.read(path, control=True),
+                    control=True,
+                    encoding=active.page_encoding,
+                )
+                if active.page_format == "opt":
+                    groups.extend(_load_opt(tree, path, text))
+                elif active.page_format == "lfp":
+                    groups.extend(_load_lfp(tree, path, text))
+                elif active.page_format == "delimited":
+                    groups.extend(_load_delimited_pages(tree, path, text, active))
         except IntakeError:
             raise
         except ex.Held:
@@ -472,7 +694,14 @@ def _controls(tree, mode):
             ) from None
         except (ValueError, OverflowError, RecursionError):
             raise IntakeError(_SCHEMA) from None
-    return records, groups
+    required_rel = set(active.dat_files) | (
+        set(active.page_files) if active.page_format != "none" else set()
+    )
+    if not required_rel.issubset(found_rel):
+        raise IntakeError(
+            "A declared load file for this intake dialect is missing from the approved input."
+        )
+    return records, groups, control_paths
 
 
 def _page_links(records, groups):
@@ -532,8 +761,13 @@ def _physical(tree, path):
     return doc
 
 
-def _logical(tree, path, key, f, links, unresolved):
+def _logical(
+    tree, path, key, f, links, unresolved, dialect: LoadDialect | None = None
+):
+    active = dialect if dialect is not None else resolve_dialect()
     meta: dict[str, object] = {"source": "/".join(path), "format": "dat"}
+    if active.name != "default":
+        meta["dialect"] = active.name
     for field in ("doc_id", "parent", "family_id", "family_start", "family_end"):
         if field in f:
             meta[field] = f[field]
@@ -554,12 +788,26 @@ def _logical(tree, path, key, f, links, unresolved):
     if found is not None:
         origin, group = found
         meta["opt_pages"] = [ident for ident, _ in group]
-        unavailable = sum(tree.reference(origin, image) is None for _, image in group)
+        unavailable = sum(
+            tree.reference(
+                origin,
+                image,
+                strip_prefixes=active.strip_path_prefixes,
+                extra_roots=active.root_parts("image"),
+            )
+            is None
+            for _, image in group
+        )
         if unavailable:
             meta["opt_missing_images"] = unavailable
             missing = True
     if f.get("native"):
-        native = tree.reference(path, f["native"])
+        native = tree.reference(
+            path,
+            f["native"],
+            strip_prefixes=active.strip_path_prefixes,
+            extra_roots=active.root_parts("native"),
+        )
         if native is None:
             meta["native_missing"] = True
             missing = True
@@ -573,13 +821,18 @@ def _logical(tree, path, key, f, links, unresolved):
         meta["reason"] = "multiple_text_renditions"
         return doc
     if raw_path:
-        ref = tree.reference(path, raw_path)
+        ref = tree.reference(
+            path,
+            raw_path,
+            strip_prefixes=active.strip_path_prefixes,
+            extra_roots=active.root_parts("text"),
+        )
         if ref is None or PurePosixPath(ref[-1]).suffix.lower() not in ex.TEXT_SUFFIXES:
             doc["status"] = "held"
             meta["reason"] = "unavailable_text_reference"
             return doc
         try:
-            text = ex.decode(tree.read(ref))
+            text = ex.decode(tree.read(ref), encoding=active.text_encoding)
         except IntakeError:
             raise
         except ValueError:
@@ -625,6 +878,7 @@ def iter_documents(
     text_mode: str | None = None,
     profile: str = "standard",
     limits: IntakeLimits | None = None,
+    dialect: str | LoadDialect | None = None,
 ) -> Iterator[dict]:
     """Yield canonical source occurrences; exhaust inside one all-or-nothing transaction.
 
@@ -675,6 +929,10 @@ def iter_documents(
     No parser messages or tracebacks are attached. Fixed limits are declared
     at module top and in `_extract`, or selected via `profile='large'`.
     """
+    try:
+        active_dialect = resolve_dialect(dialect)
+    except DialectError as exc:
+        raise IntakeError(str(exc)) from None
     if (
         not isinstance(production, str)
         or not production.strip()
@@ -683,17 +941,28 @@ def iter_documents(
         raise IntakeError("A nonblank production label is required.")
     if text_mode not in (None, "path", "inline"):
         raise IntakeError("text_mode must be 'path', 'inline' or None.")
+    if (
+        text_mode is not None
+        and active_dialect.text_mode is not None
+        and text_mode != active_dialect.text_mode
+    ):
+        raise IntakeError(
+            "Conflicting text_mode specified by options and intake dialect."
+        )
+    effective_text_mode = (
+        text_mode if text_mode is not None else active_dialect.text_mode
+    )
     active_limits = limits if limits is not None else IntakeLimits.for_profile(profile)
     try:
         fd = _root_fd(root)
         try:
             tree = _Frozen(fd, limits=active_limits)
-            records, groups = _controls(tree, text_mode)
+            records, groups, control_paths = _controls(
+                tree, effective_text_mode, active_dialect
+            )
             links, unresolved = _page_links(records, groups)
             physical = [
-                p
-                for p in sorted(tree.files)
-                if PurePosixPath(p[-1]).suffix.lower() not in (".dat", ".opt")
+                p for p in sorted(tree.files) if p not in control_paths
             ]
             if len(physical) + len(records) > active_limits.max_documents:
                 raise IntakeError(_LIMIT)
@@ -713,7 +982,9 @@ def iter_documents(
             for path in physical:
                 yield bounded(_physical(tree, path))
             for path, key, fields in records:
-                yield bounded(_logical(tree, path, key, fields, links, unresolved))
+                yield bounded(
+                    _logical(tree, path, key, fields, links, unresolved, active_dialect)
+                )
             tree.check_all()
         finally:
             os.close(fd)

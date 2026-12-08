@@ -132,6 +132,33 @@ def _validate_case_and_root(case: Path, root: Path, model_dir: Path | None):
             raise Usage("delivery_and_model_must_be_separate")
 
 
+def _resolve_cli_dialect(args, root: Path):
+    from .dialects import resolve_dialect
+
+    if getattr(args, "dialect_file", None) is not None:
+        if args.dialect != "default":
+            raise Usage("cannot_combine_dialect_and_dialect_file")
+        df = args.dialect_file.absolute()
+        if os.path.islink(df):
+            return resolve_dialect(dialect_file=df)
+        root_abs = root.absolute()
+        if df == root_abs or root_abs in df.parents or df in root_abs.parents:
+            raise Usage("dialect_file_must_be_outside_delivery")
+        try:
+            df_real = df.resolve(strict=True)
+            root_real = root.resolve(strict=True)
+        except OSError:
+            return resolve_dialect(dialect_file=df)
+        if (
+            df_real == root_real
+            or root_real in df_real.parents
+            or df_real in root_real.parents
+        ):
+            raise Usage("dialect_file_must_be_outside_delivery")
+        return resolve_dialect(dialect=args.dialect, dialect_file=df)
+    return resolve_dialect(dialect=args.dialect)
+
+
 def _format_report(status: dict, gaps: list[dict] | None = None) -> str:
     vc = status["vector_coverage"]
     eligible = vc["eligible_passages"]
@@ -188,13 +215,31 @@ def _format_report(status: dict, gaps: list[dict] | None = None) -> str:
                 if g.get("bates_start")
                 else ""
             )
+            details = []
+            if g.get("reason"):
+                details.append(f"reason={g['reason']}")
+            if g.get("opt_unresolved"):
+                details.append("opt_unresolved=true")
+            if g.get("opt_missing_images"):
+                details.append(f"opt_missing_images={g['opt_missing_images']}")
+            if g.get("native_missing"):
+                details.append("native_missing=true")
+            if g.get("pages_without_native_text"):
+                details.append(
+                    f"pages_without_native_text={g['pages_without_native_text']}"
+                )
+            if g.get("pages_failed"):
+                details.append(f"pages_failed={g['pages_failed']}")
+            detail_text = f" ({'; '.join(details)})" if details else ""
             lines.append(
-                f"  - [{g['production']}] {g['status']}: {g['title']}{bates} ({g['document_id']})"
+                f"  - [{g['production']}] {g['status']}: {g['title']}{bates} ({g['document_id']}){detail_text}"
             )
     return "\n".join(lines)
 
 
 def parse(argv):
+    from .dialects import BUILTIN_DIALECTS
+
     p = argparse.ArgumentParser(
         prog="discovery-weave",
         description="Local, citable discovery search; no cloud model required.",
@@ -203,6 +248,16 @@ def parse(argv):
     sub = p.add_subparsers(dest="command", required=True)
     d = sub.add_parser("demo", help="create new, entirely fictional delivery folders")
     d.add_argument("directory", type=Path)
+
+    dl = sub.add_parser(
+        "dialects",
+        help="list built-in intake dialects or print a starter JSON template",
+    )
+    dl.add_argument(
+        "--template",
+        action="store_true",
+        help="print a sample custom vendor dialect JSON template",
+    )
 
     m = sub.add_parser("model", help="install or verify the pinned local CPU encoder")
     msub = m.add_subparsers(dest="model_action", required=True)
@@ -250,6 +305,17 @@ def parse(argv):
                 choices=["standard", "large"],
                 default="standard",
                 help="intake limit profile (default: standard)",
+            )
+            c.add_argument(
+                "--dialect",
+                choices=sorted(BUILTIN_DIALECTS),
+                default="default",
+                help="built-in load-file intake dialect (default: default)",
+            )
+            c.add_argument(
+                "--dialect-file",
+                type=Path,
+                help="JSON file defining a custom vendor load-file dialect",
             )
         if name == "ingest":
             c.add_argument(
@@ -342,6 +408,22 @@ def run(args):
         from .demo import generate
 
         return generate(args.directory)
+    if cmd == "dialects":
+        from .dialects import BUILTIN_DIALECTS, dialect_template
+
+        if args.template:
+            return dialect_template()
+        return {
+            "dialects": {
+                name: {
+                    "dat_extensions": list(d.dat_extensions),
+                    "dat_delimiter": d.dat_delimiter or "auto",
+                    "page_format": d.page_format,
+                    "page_extensions": list(d.page_extensions),
+                }
+                for name, d in BUILTIN_DIALECTS.items()
+            }
+        }
     if cmd == "model":
         from . import _model_fetch
 
@@ -372,6 +454,7 @@ def run(args):
         ):
             raise Usage("choose_a_new_case_directory_under_a_real_parent")
         _validate_case_and_root(case, args.root, args.model_dir)
+        active_dialect = _resolve_cli_dialect(args, args.root)
         enc = _make_encoder(args)
         if os.path.lexists(case):
             db = case_db(case)
@@ -386,6 +469,7 @@ def run(args):
                     args.production,
                     text_mode=args.text_mode,
                     profile=args.profile,
+                    dialect=active_dialect,
                 ),
             )
             embed_summary = None
@@ -405,6 +489,8 @@ def run(args):
             "token_ready": os.path.lexists(db.parent / "tool-token"),
             "status": status,
         }
+        if active_dialect.name != "default":
+            out["dialect"] = active_dialect.name
         if embed_summary is not None:
             out["embed"] = embed_summary
         return out
@@ -438,6 +524,7 @@ def run(args):
 
             root = args.root.absolute()
             _validate_case_and_root(db.parent, root, args.model_dir)
+            active_dialect = _resolve_cli_dialect(args, root)
             return store.ingest(
                 args.production,
                 iter_documents(
@@ -445,6 +532,7 @@ def run(args):
                     args.production,
                     text_mode=args.text_mode,
                     profile=args.profile,
+                    dialect=active_dialect,
                 ),
                 encoder=_make_encoder(args),
             )
@@ -479,16 +567,26 @@ def run(args):
                         status=gap_status, limit=50 - len(gaps)
                     )["results"]
                     for row in batch:
-                        gaps.append(
-                            {
-                                "document_id": row["document_id"],
-                                "production": row["production"],
-                                "status": row["status"],
-                                "title": row["title"],
-                                "bates_start": row["bates_start"],
-                                "bates_end": row["bates_end"],
-                            }
-                        )
+                        meta = row.get("metadata") or {}
+                        gap = {
+                            "document_id": row["document_id"],
+                            "production": row["production"],
+                            "status": row["status"],
+                            "title": row["title"],
+                            "bates_start": row["bates_start"],
+                            "bates_end": row["bates_end"],
+                        }
+                        for key in (
+                            "reason",
+                            "opt_unresolved",
+                            "opt_missing_images",
+                            "native_missing",
+                            "pages_without_native_text",
+                            "pages_failed",
+                        ):
+                            if key in meta and meta[key] not in (None, False, 0, ""):
+                                gap[key] = meta[key]
+                        gaps.append(gap)
             if args.json:
                 out = {"status": status}
                 if gaps is not None:
@@ -554,6 +652,7 @@ def run(args):
 
 
 def main(argv=None):
+    from .dialects import DialectError
     from .intake import IntakeError
     from .semantic import SemanticError
 
@@ -570,8 +669,8 @@ def main(argv=None):
         return 1
     except Usage as exc:
         code = str(exc)
-    except (IntakeError, SemanticError) as exc:
-        # Both modules emit fixed, content-free diagnostics, never source values.
+    except (DialectError, IntakeError, SemanticError) as exc:
+        # All three modules emit fixed, content-free diagnostics, never source values.
         code = str(exc)
     except FileExistsError:
         code = "target_already_exists"
