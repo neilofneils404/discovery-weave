@@ -15,7 +15,7 @@ def main():
     p.add_argument("--model-dir", type=Path)
     args = p.parse_args()
 
-    def cli(*parts, good=True):
+    def cli(*parts, good=True, parse_json=True):
         r = subprocess.run(
             [sys.executable, "-m", "discovery_weave", *map(str, parts)],
             capture_output=True,
@@ -26,7 +26,8 @@ def main():
             raise RuntimeError(f"{parts[0]} did not complete: {r.stderr.strip()}")
         if not good and r.returncode == 0:
             raise RuntimeError(f"{parts[0]} was unexpectedly accepted")
-        return json.loads(r.stdout if good else r.stderr)
+        out = r.stdout if good else r.stderr
+        return json.loads(out) if parse_json else out
 
     with tempfile.TemporaryDirectory(prefix="weave-fiction-") as temp:
         base = Path(temp)
@@ -89,8 +90,35 @@ def main():
         changed = cli("add", *opt, "--production", "A", "--root", incoming / "first")
         assert changed["updated"] >= 1 and not cli("search", *opt, "violet")["results"]
         cli("read", *opt, old, good=False)
+
+        # Exercise one-command ingest, VTT transcript, case-insensitive literal, report, documents, document, and read context window.
+        extra = base / "extra"
+        extra.mkdir()
+        filler = "Observed the harbor lantern log at pier seven. " * 25
+        (extra / "radio.vtt").write_text(
+            "WEBVTT\n\n"
+            "00:01.000 --> 00:04.000\n<v Dispatcher>Check north pier.</v>\n\n"
+            f"00:05.000 --> 00:20.000\n{filler}\n\n"
+            "00:21.000 --> 00:25.000\n<v Dispatcher>LANTERN verified at pier.</v>\n",
+            encoding="utf-8",
+        )
+        case2 = base / "case2"
+        ing = cli("ingest", "--case", case2, "--production", "P1", "--root", extra)
+        assert ing["ingest"]["inserted"] == 1 and ing["token_ready"] is True
+        rep_text = cli("report", "--case", case2, "--list-gaps", parse_json=False)
+        assert "Discovery Weave Case Report" in rep_text
+        listed = cli("documents", "--case", case2, "--title", "RADIO")
+        assert listed["total_documents"] == 1
+        did = listed["results"][0]["document_id"]
+        doc_pages = cli("document", "--case", case2, did, "--start", "0", "--limit", "5")
+        assert doc_pages["total_passages"] >= 2
+        ci = cli("literal", "--case", case2, "lantern verified", "--ignore-case")
+        assert ci["matched_passages"] == 1
+        win = cli("read", "--case", case2, ci["results"][0]["passage_id"], "--before", "1")
+        assert len(win["before"]) == 1 and "Dispatcher:" in doc_pages["passages"][0]["text"]
+
         print(
-            "PASS: invented mixed delivery, ambiguous mapping refusal, supplement, unchanged replay, Bates, literal scan, exact citation, shorter correction."
+            "PASS: invented mixed delivery, ambiguous mapping refusal, supplement, unchanged replay, Bates, literal scan, exact citation, shorter correction, ingest/report/document/VTT."
         )
         if args.model_dir:
             cli("embed", *opt, "--model-dir", args.model_dir)

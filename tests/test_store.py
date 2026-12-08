@@ -562,6 +562,139 @@ finally:
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
             self.assertEqual(list(self.root.glob(path.name + "-*")), [])
 
+    def test_read_context_window_and_document_pagination(self):
+        doc_a = record(
+            "report-a",
+            *[(f"p{i}", f"Statement line {i}.") for i in range(5)],
+            title="Report A",
+            custodian="Desk 1",
+        )
+        doc_b = record(
+            "report-b",
+            ("p0", "Separate file opening."),
+            ("p1", "Separate file closing."),
+            title="Report B",
+            custodian="Desk 2",
+        )
+        self.case.ingest("Prod1", [doc_a, doc_b])
+        mid = self.case.literal("Statement line 2.")["results"][0]
+        did_a = mid["document_id"]
+        opened = self.case.read(mid["passage_id"], before=2, after=2)
+        assert opened is not None
+        self.assertEqual(
+            [p["position"] for p in opened["before"]],
+            [0, 1],
+        )
+        self.assertEqual(
+            [p["position"] for p in opened["after"]],
+            [3, 4],
+        )
+        first = self.case.read(opened["before"][0]["passage_id"], before=3, after=1)
+        assert first is not None
+        self.assertEqual(first["before"], [])
+        self.assertEqual([p["position"] for p in first["after"]], [1])
+
+        page1 = self.case.document(did_a, start=0, limit=2)
+        assert page1 is not None
+        self.assertEqual((page1["total_passages"], page1["returned"], page1["next_start"], page1["complete"]), (5, 2, 2, False))
+        page2 = self.case.document(did_a, start=page1["next_start"], limit=2)
+        assert page2 is not None
+        self.assertEqual((page2["returned"], page2["next_start"]), (2, 4))
+        page3 = self.case.document(did_a, start=page2["next_start"], limit=2)
+        assert page3 is not None
+        self.assertIsNone(page3["next_start"])
+        self.assertEqual([p["position"] for p in page3["passages"]], [4])
+        self.assertIsNone(self.case.document("d_missing"))
+
+    def test_documents_filtering_and_pagination(self):
+        self.case.ingest(
+            "Alpha",
+            [
+                record("k1", ("l1", "Body one."), title="Dispatch Log Alpha", custodian="Reed"),
+                record("k2", title="Bodycam Video", status="unsupported", custodian="Vance", metadata={"format": "mp4"}),
+            ],
+        )
+        self.case.ingest(
+            "Beta",
+            [
+                record("k3", ("l1", "Body three."), title="Dispatch Summary Beta", custodian="Reed"),
+            ],
+        )
+        all_docs = self.case.documents(limit=2, offset=0)
+        self.assertEqual((all_docs["total_documents"], all_docs["returned"], all_docs["next_offset"], all_docs["complete"]), (3, 2, 2, False))
+        page2 = self.case.documents(limit=2, offset=all_docs["next_offset"])
+        self.assertIsNone(page2["next_offset"])
+        self.assertEqual(page2["returned"], 1)
+
+        by_title = self.case.documents(title_contains="DISPATCH", custodian="Reed")
+        self.assertEqual(by_title["total_documents"], 2)
+        self.assertEqual({r["production"] for r in by_title["results"]}, {"Alpha", "Beta"})
+
+        unsup = self.case.documents(status="unsupported", production="Alpha")
+        self.assertEqual(unsup["total_documents"], 1)
+        self.assertIsNone(unsup["results"][0]["first_passage_id"])
+
+    def test_case_insensitive_literal_with_unicode_and_filters(self):
+        self.case.ingest(
+            "P1",
+            [
+                record("a", ("p1", "Die Straße near MIRANDA Gate."), ("p2", "Rosé ticket."), custodian="Vance"),
+                record("b", ("p1", "Miranda note in another file."), custodian="Reed"),
+            ],
+        )
+        self.assertEqual(self.case.literal("miranda", case_sensitive=True)["matched_passages"], 0)
+        ci = self.case.literal("miranda", case_sensitive=False)
+        self.assertFalse(ci["case_sensitive"])
+        self.assertEqual(ci["matched_passages"], 2)
+        self.assertEqual(self.case.literal("STRASSE", case_sensitive=False)["matched_passages"], 1)
+        self.assertEqual(self.case.literal("rosé", case_sensitive=False)["matched_passages"], 1)
+        scoped = self.case.literal("miranda", case_sensitive=False, custodian="Vance")
+        self.assertEqual(scoped["matched_passages"], 1)
+        did = scoped["results"][0]["document_id"]
+        self.assertEqual(self.case.search("ticket", document_id=did)["results"][0]["text"], "Rosé ticket.")
+        self.assertEqual(self.case.search("ticket", custodian="Reed")["results"], [])
+
+    def test_status_by_production_and_coverage_gaps(self):
+        enc = FixtureEncoder()
+        self.case.ingest(
+            "P1",
+            [
+                record("d1", ("p1", "Plain statement.")),
+                record("d2", ("page 1", "Typed cover."), status="partial", metadata={"pages_without_native_text": 3}),
+                record("d3", title="clip.mp4", status="unsupported", metadata={"format": "mp4"}),
+            ],
+        )
+        self.case.ingest("P2", [record("d4", ("p1", "Embedded note."))], encoder=enc)
+        st = self.case.status()
+        self.assertEqual(st["by_production"]["P1"]["documents"], 3)
+        self.assertEqual(st["by_production"]["P1"]["passages"], 2)
+        self.assertEqual(st["by_production"]["P1"]["embedded_passages"], 0)
+        self.assertEqual(st["by_production"]["P2"]["embedded_passages"], 1)
+        self.assertEqual(
+            st["coverage_gaps"],
+            {"pdfs_with_unextracted_pages": 1, "unsupported_by_format": {"mp4": 1}},
+        )
+
+    def test_checkpointed_build_vectors_resumes_and_reports_progress(self):
+        docs = [record(f"doc-{i}", ("p1", f"item {i}")) for i in range(70)]
+        self.case.ingest("Batch", docs)
+        failing = FixtureEncoder({"item 68": [1, 2, 3]})
+        with self.assertRaises(ValueError):
+            self.case.build_vectors(failing, checkpoint_batches=1)
+        # First two batches (64 vectors) survived the third-batch failure.
+        self.assertEqual(self.case.status()["vectors"], 64)
+        progress = []
+        good = FixtureEncoder()
+        res = self.case.build_vectors(
+            good,
+            checkpoint_batches=1,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(res["added"], 6)
+        self.assertEqual(res["embedded_passages"], 70)
+        self.assertEqual(res["missing_passages"], 0)
+        self.assertEqual(progress, [(6, 6)])
+
 
 if __name__ == "__main__":
     unittest.main()

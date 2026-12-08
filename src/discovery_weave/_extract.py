@@ -35,10 +35,13 @@ SUPPORTED = TEXT_SUFFIXES | {
     ".htm",
     ".docx",
     ".xlsx",
+    ".srt",
+    ".vtt",
 }
 MAX_TEXT_CHARS = 4 * 1024 * 1024
 MAX_UNITS = 20_000
 CHUNK = 2400
+TRANSCRIPT_SEGMENT_CHARS = 1200
 MAX_COLUMNS = 512
 MAX_ROWS = 50_000
 MAX_ZIP_MEMBERS = 1024
@@ -82,8 +85,9 @@ def decode(data: bytes, *, control=False) -> str:
     return text
 
 
-def rows(text: str, delimiter: str, quote: str = '"'):
+def rows(text: str, delimiter: str, quote: str = '"', *, max_rows: int | None = None):
     """Bounded CSV records, doubled quotes and real quoted newlines; no global dialect state."""
+    row_limit = MAX_ROWS if max_rows is None else max_rows
     term = re.compile("[" + re.escape(delimiter) + "\r\n]")
     i = count = 0
     n = len(text)
@@ -126,17 +130,62 @@ def rows(text: str, delimiter: str, quote: str = '"'):
                 break
             raise Invalid()
         count += 1
-        if count > MAX_ROWS:
+        if count > row_limit:
             raise Held()
         yield row
 
 
+def _split_spans(text: str, limit: int) -> list[tuple[int, int]]:
+    if len(text) <= limit:
+        return [(0, len(text))]
+    spans: list[tuple[int, int]] = []
+    start = 0
+    n = len(text)
+    floor = limit // 2
+    while start < n:
+        if start + limit >= n:
+            spans.append((start, n))
+            break
+        window = text[start : start + limit]
+        cut = None
+        idx = window.rfind("\n\n", floor)
+        if idx != -1:
+            cut = idx + 2
+        if cut is None:
+            idx = window.rfind("\n", floor)
+            if idx != -1:
+                cut = idx + 1
+        if cut is None:
+            best = -1
+            for sep in (". ", "! ", "? ", ".\t", "!\t", "?\t"):
+                pos = window.rfind(sep, floor)
+                if pos > best:
+                    best = pos
+            if best != -1:
+                cut = best + 2
+        if cut is None:
+            best = max(window.rfind(" ", floor), window.rfind("\t", floor))
+            if best != -1:
+                cut = best + 1
+        if cut is None or cut <= 0:
+            cut = limit
+        spans.append((start, start + cut))
+        start += cut
+    return spans
+
+
 class Units:
-    def __init__(self):
+    def __init__(
+        self, *, max_text_chars: int | None = None, max_units: int | None = None
+    ):
         self.passages = []
         self.size = 0
         self.partial = False
         self.meta = {}
+        self.max_text_chars = (
+            MAX_TEXT_CHARS if max_text_chars is None else max_text_chars
+        )
+        self.max_units = MAX_UNITS if max_units is None else max_units
 
     def add(self, locator: str, text: str):
         if not text.strip():
@@ -144,18 +193,16 @@ class Units:
         if "\x00" in text or re.search(r"[\ud800-\udfff]", text):
             raise Invalid()
         self.size += len(text)
-        if self.size > MAX_TEXT_CHARS:
+        if self.size > self.max_text_chars:
             raise Held()
-        for i in range(0, len(text), CHUNK):
-            if len(self.passages) >= MAX_UNITS:
+        spans = _split_spans(text, CHUNK)
+        whole = len(text) <= CHUNK
+        for start, end in spans:
+            if len(self.passages) >= self.max_units:
                 raise Held()
-            piece = text[i : i + CHUNK]
+            piece = text[start:end]
             if piece.strip():
-                loc = (
-                    locator
-                    if len(text) <= CHUNK
-                    else f"{locator} [chars {i}:{i + len(piece)}]"
-                )
+                loc = locator if whole else f"{locator} [chars {start}:{end}]"
                 self.passages.append({"locator": loc, "text": piece})
 
     def result(self, status=None):
@@ -168,8 +215,10 @@ class Units:
         return status, self.passages, self.meta
 
 
-def document_text(text, locator):
-    units = Units()
+def document_text(
+    text, locator, *, max_text_chars: int | None = None, max_units: int | None = None
+):
+    units = Units(max_text_chars=max_text_chars, max_units=max_units)
     units.add(locator, text)
     return units.result()
 
@@ -600,39 +649,175 @@ def _excel(z, u):
         if ws.tag != S + "worksheet":
             raise Invalid()
         seen = set()
-        for cell in ws.iterfind(S + "sheetData/" + S + "row/" + S + "c"):
-            coord = cell.get("r", "")
-            if not re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]{0,6}", coord) or coord in seen:
-                raise Invalid()
-            seen.add(coord)
-            typ = cell.get("t", "n")
-            value = cell.findtext(S + "v")
-            if typ == "inlineStr":
-                value = _rich_text(cell.find(S + "is"))
-            elif typ == "s":
+        for row_el in ws.iterfind(S + "sheetData/" + S + "row"):
+            row_cells = []
+            for cell in row_el.findall(S + "c"):
+                coord = cell.get("r", "")
                 if (
-                    value is None
-                    or not re.fullmatch(r"[0-9]{1,8}", value)
-                    or int(value) >= len(strings)
+                    not re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]{0,6}", coord)
+                    or coord in seen
                 ):
                     raise Invalid()
-                value = strings[int(value)]
-            elif typ not in ("n", "str", "d", "b", "e"):
-                u.partial = True
-                continue
-            if value is None or value == "":
-                if cell.find(S + "f") is not None:
+                seen.add(coord)
+                typ = cell.get("t", "n")
+                value = cell.findtext(S + "v")
+                if typ == "inlineStr":
+                    value = _rich_text(cell.find(S + "is"))
+                elif typ == "s":
+                    if (
+                        value is None
+                        or not re.fullmatch(r"[0-9]{1,8}", value)
+                        or int(value) >= len(strings)
+                    ):
+                        raise Invalid()
+                    value = strings[int(value)]
+                elif typ not in ("n", "str", "d", "b", "e"):
                     u.partial = True
-            else:
-                u.add(f"sheet {label}!{coord}", value)
+                    continue
+                if value is None or value == "":
+                    if cell.find(S + "f") is not None:
+                        u.partial = True
+                elif value.strip():
+                    row_cells.append((coord, value))
+            if row_cells:
+                coords = [coord for coord, _ in row_cells]
+                vals = [val for _, val in row_cells]
+                r_attr = row_el.get("r", "")
+                if re.fullmatch(r"[1-9][0-9]{0,6}", r_attr):
+                    row_num = r_attr
+                else:
+                    match = re.search(r"[0-9]+$", coords[0])
+                    row_num = match.group() if match else "?"
+                coord_span = (
+                    ", ".join(coords)
+                    if len(coords) <= 8
+                    else f"{coords[0]}..{coords[-1]}"
+                )
+                u.add(f"sheet {label} row {row_num} ({coord_span})", "\t".join(vals))
 
 
-def _pdf_child(data):
+_SRT_TS = re.compile(
+    r"^(\d{1,2}:\d{2}:\d{2}[.,]\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[.,]\d{3})(?:\s+.*)?$"
+)
+_VTT_TS = re.compile(
+    r"^((?:\d{1,2}:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}\.\d{3})(?:\s+.*)?$"
+)
+_VTT_VOICE = re.compile(r"<v(?:\.[^>\s]+)?\s+([^>]+)>", re.IGNORECASE)
+_TRANSCRIPT_TAGS = re.compile(
+    r"</?(?:v|i|b|u|c(?:\.[^>]*)?|lang(?:\s+[^>]*)?|font(?:\s+[^>]*)?)>",
+    re.IGNORECASE,
+)
+_VTT_INLINE_TS = re.compile(r"<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}>")
+
+
+def _norm_ts(ts: str) -> str:
+    ts = ts.replace(",", ".")
+    parts = ts.split(":")
+    if len(parts) == 2:
+        return f"00:{parts[0]}:{parts[1]}"
+    return f"{parts[0].zfill(2)}:{parts[1]}:{parts[2]}"
+
+
+def _clean_cue_line(suffix: str, line: str) -> str:
+    if suffix == ".vtt":
+        line = _VTT_VOICE.sub(r"\1: ", line)
+        line = _VTT_INLINE_TS.sub("", line)
+    line = _TRANSCRIPT_TAGS.sub("", line)
+    return line.strip()
+
+
+def _transcript(suffix: str, text: str, u: Units):
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    stripped = norm.lstrip("\ufeff").strip()
+    if suffix == ".vtt":
+        if not stripped:
+            raise Invalid()
+        blocks = re.split(r"\n[ \t]*\n+", stripped)
+        header_lines = blocks[0].split("\n")
+        if not header_lines[0].startswith("WEBVTT"):
+            raise Invalid()
+        if len(header_lines[0]) > 6 and header_lines[0][6] not in (" ", "\t", "-"):
+            raise Invalid()
+        candidate_blocks = blocks[1:]
+        has_extra = bool(candidate_blocks) or len(header_lines) > 1
+    else:
+        if not stripped:
+            return u.result()
+        blocks = re.split(r"\n[ \t]*\n+", stripped)
+        candidate_blocks = blocks
+        has_extra = True
+    ts_re = _VTT_TS if suffix == ".vtt" else _SRT_TS
+    cues: list[tuple[str, str, str]] = []
+    for block in candidate_blocks:
+        lines = [ln.rstrip() for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        if suffix == ".vtt":
+            head = lines[0].strip()
+            if (
+                head == "NOTE"
+                or head.startswith(("NOTE ", "NOTE\t"))
+                or head in ("STYLE", "REGION")
+                or head.startswith(("STYLE ", "STYLE\t", "REGION ", "REGION\t"))
+            ):
+                continue
+        match = ts_re.match(lines[0].strip())
+        body_start = 1
+        if match is None and len(lines) >= 2:
+            if suffix == ".vtt" or lines[0].strip().isdigit():
+                match = ts_re.match(lines[1].strip())
+                body_start = 2
+        if match is None:
+            continue
+        start_ts = _norm_ts(match.group(1))
+        end_ts = _norm_ts(match.group(2))
+        cleaned = [
+            cl for raw in lines[body_start:] if (cl := _clean_cue_line(suffix, raw))
+        ]
+        if cleaned:
+            cues.append((start_ts, end_ts, "\n".join(cleaned)))
+    if not cues:
+        if has_extra:
+            raise Invalid()
+        return u.result()
+    seg_start = seg_end = None
+    seg_lines: list[str] = []
+    seg_chars = 0
+    for c_start, c_end, c_text in cues:
+        added_len = len(c_text) + (1 if seg_lines else 0)
+        if seg_lines and seg_chars + added_len > TRANSCRIPT_SEGMENT_CHARS:
+            u.add(f"transcript {seg_start}-{seg_end}", "\n".join(seg_lines))
+            seg_start = c_start
+            seg_end = c_end
+            seg_lines = [c_text]
+            seg_chars = len(c_text)
+        else:
+            if seg_start is None:
+                seg_start = c_start
+            seg_end = c_end
+            seg_lines.append(c_text)
+            seg_chars += added_len
+    if seg_lines:
+        u.add(f"transcript {seg_start}-{seg_end}", "\n".join(seg_lines))
+    u.meta["cue_count"] = len(cues)
+    return u.result()
+
+
+def _pdf_child(
+    data,
+    *,
+    max_pages: int = MAX_PDF_PAGES,
+    mem_mb: int = 512,
+    cpu_sec: int = 8,
+    max_text_chars: int | None = None,
+    max_units: int | None = None,
+):
     """Native text only. A blank page is not proof that no words are pictured."""
     import resource
 
-    resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
-    resource.setrlimit(resource.RLIMIT_CPU, (8, 9))
+    mem_bytes = mem_mb << 20
+    resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_sec, cpu_sec + 1))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     try:
         from pypdf import PdfReader  # type: ignore[import-not-found]  # optional extra
@@ -652,9 +837,9 @@ def _pdf_child(data):
     if reader.is_encrypted:
         raise Held()
     count = len(reader.pages)
-    if count > MAX_PDF_PAGES:
+    if count > max_pages:
         raise Held()
-    u = Units()
+    u = Units(max_text_chars=max_text_chars, max_units=max_units)
     u.meta["page_count"] = count
     empty = bad = 0
     for number, page in enumerate(reader.pages, 1):
@@ -674,21 +859,46 @@ def _pdf_child(data):
     return u.result("failed" if bad and not u.passages else None)
 
 
-def _pdf(data):
+def _pdf(
+    data,
+    *,
+    max_file_bytes: int = 16 << 20,
+    max_pdf_pages: int = MAX_PDF_PAGES,
+    pdf_timeout: int = 12,
+    pdf_memory_bytes: int = 512 << 20,
+    pdf_cpu_seconds: int = 8,
+    max_text_chars: int | None = None,
+    max_units: int | None = None,
+):
     # -I prevents input-tree imports; stderr (including parser warnings) is never published.
+    mem_mb = max(128, pdf_memory_bytes >> 20)
+    cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        str(Path(__file__).absolute()),
+        "--native-pdf",
+        "--max-pages",
+        str(max_pdf_pages),
+        "--max-bytes",
+        str(max_file_bytes),
+        "--mem-mb",
+        str(mem_mb),
+        "--cpu-sec",
+        str(pdf_cpu_seconds),
+    ]
+    if max_text_chars is not None:
+        cmd.extend(["--max-text-chars", str(max_text_chars)])
+    if max_units is not None:
+        cmd.extend(["--max-units", str(max_units)])
+    stdout_cap = max(32 << 20, (max_text_chars or MAX_TEXT_CHARS) * 2)
     try:
         process = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                str(Path(__file__).absolute()),
-                "--native-pdf",
-            ],
+            cmd,
             input=data,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=12,
+            timeout=pdf_timeout,
             check=False,
             close_fds=True,
         )
@@ -696,38 +906,81 @@ def _pdf(data):
         raise Held() from None
     if process.returncode < 0:
         raise Held()
-    if process.returncode or len(process.stdout) > 32 << 20:
+    if process.returncode or len(process.stdout) > stdout_cap:
         raise Invalid()
     return json.loads(process.stdout)
 
 
-def extract(suffix: str, data: bytes):
+def extract(
+    suffix: str,
+    data: bytes,
+    *,
+    max_file_bytes: int = 16 << 20,
+    max_pdf_pages: int = MAX_PDF_PAGES,
+    pdf_timeout: int = 12,
+    pdf_memory_bytes: int = 512 << 20,
+    pdf_cpu_seconds: int = 8,
+    max_text_chars: int | None = None,
+    max_units: int | None = None,
+    max_rows: int | None = None,
+):
     """Return (status, passages, metadata), with only fixed diagnostic categories.
 
     DOCX: main-body paragraphs including tables, no headers/revisions/embedded
     content. XLSX: workbook-listed internal worksheets, ordinary stored cell
-    values (including hidden worksheet cells) and cached formula values; no
+    values (including hidden worksheet cells) and cached formula values by row; no
     number formatting or recalculation, no hidden-sheet exclusion policy.
     EML: selected envelope headers and eligible body parts; filenames are
     metadata; attachments and alternative duplicates are never parent text.
-    HTML is static text, not a rendered browser page; CSV/TSV units are cells.
+    HTML is static text, not a rendered browser page; CSV/TSV units are rows;
+    SRT/VTT transcripts are timecoded cue segments.
     """
+    if max_file_bytes > (16 << 20):
+        if max_text_chars is None:
+            max_text_chars = max(MAX_TEXT_CHARS, max_file_bytes)
+        if max_units is None:
+            max_units = max(MAX_UNITS, 200_000)
+        if max_rows is None:
+            max_rows = max(MAX_ROWS, 250_000)
     try:
         if suffix in TEXT_SUFFIXES:
-            return document_text(decode(data), "document text")
+            return document_text(
+                decode(data),
+                "document text",
+                max_text_chars=max_text_chars,
+                max_units=max_units,
+            )
         if suffix in (".html", ".htm"):
-            return document_text(_html(decode(data)), "HTML body")
+            return document_text(
+                _html(decode(data)),
+                "HTML body",
+                max_text_chars=max_text_chars,
+                max_units=max_units,
+            )
         if suffix == ".eml":
             return _email(data)
         if suffix == ".pdf":
-            return _pdf(data)
-        u = Units()
+            return _pdf(
+                data,
+                max_file_bytes=max_file_bytes,
+                max_pdf_pages=max_pdf_pages,
+                pdf_timeout=pdf_timeout,
+                pdf_memory_bytes=pdf_memory_bytes,
+                pdf_cpu_seconds=pdf_cpu_seconds,
+                max_text_chars=max_text_chars,
+                max_units=max_units,
+            )
+        u = Units(max_text_chars=max_text_chars, max_units=max_units)
+        if suffix in (".srt", ".vtt"):
+            return _transcript(suffix, decode(data), u)
         if suffix in (".csv", ".tsv"):
             for i, row in enumerate(
-                rows(decode(data), "\t" if suffix == ".tsv" else ","), 1
+                rows(decode(data), "\t" if suffix == ".tsv" else ",", max_rows=max_rows),
+                1,
             ):
-                for j, cell in enumerate(row, 1):
-                    u.add(f"row {i} column {j}", cell)
+                non_empty = [cell for cell in row if cell.strip()]
+                if non_empty:
+                    u.add(f"row {i}", "\t".join(non_empty))
         elif suffix in (".docx", ".xlsx"):
             archive = _Office(data)
             try:
@@ -744,14 +997,45 @@ def extract(suffix: str, data: bytes):
         return "failed", [], {"reason": "invalid_or_unreadable_content"}
 
 
+def _parse_pdf_args(argv: list[str]):
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--native-pdf", action="store_true", required=True)
+    parser.add_argument("--max-pages", type=int, default=MAX_PDF_PAGES)
+    parser.add_argument("--max-bytes", type=int, default=16 << 20)
+    parser.add_argument("--mem-mb", type=int, default=512)
+    parser.add_argument("--cpu-sec", type=int, default=8)
+    parser.add_argument("--max-text-chars", type=int, default=None)
+    parser.add_argument("--max-units", type=int, default=None)
+    parsed = parser.parse_args(argv)
+    if (
+        not 1 <= parsed.max_pages <= 10_000
+        or not 1 <= parsed.max_bytes <= (512 << 20)
+        or not 64 <= parsed.mem_mb <= 4096
+        or not 1 <= parsed.cpu_sec <= 300
+    ):
+        raise ValueError("invalid_pdf_limits")
+    return parsed
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--native-pdf"]:
+    try:
+        opts = _parse_pdf_args(sys.argv[1:])
+    except (SystemExit, ValueError):
         raise SystemExit(2)
     try:
-        payload = sys.stdin.buffer.read((16 << 20) + 1)
-        if len(payload) > 16 << 20:
+        payload = sys.stdin.buffer.read(opts.max_bytes + 1)
+        if len(payload) > opts.max_bytes:
             raise Held()
-        result = _pdf_child(payload)
+        result = _pdf_child(
+            payload,
+            max_pages=opts.max_pages,
+            mem_mb=opts.mem_mb,
+            cpu_sec=opts.cpu_sec,
+            max_text_chars=opts.max_text_chars,
+            max_units=opts.max_units,
+        )
     except (Held, MemoryError, RecursionError):
         result = "held", [], {"reason": "pdf_policy_or_limit"}
     except Exception:  # noqa: BLE001 -- never send a parser diagnostic to the caller.

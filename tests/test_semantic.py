@@ -243,6 +243,126 @@ class PreprocessingTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("base lexical retrieval without ML: verified", result.stdout)
 
+    def test_builtin_model_verify_reads_offline_and_refuses_tampered(self):
+        from discovery_weave import _model_fetch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "assets"
+            payloads = {
+                "tokenizer.json": b"tokenizer fixture",
+                "tiny.onnx": b"graph fixture",
+            }
+            assets = tuple(
+                semantic.Asset(n, n, len(b), hashlib.sha256(b).hexdigest())
+                for n, b in payloads.items()
+            )
+            with patch.object(semantic, "ASSETS", assets):
+                _model_fetch.install(dest, downloader=lambda a: payloads[a.name])
+                info = _model_fetch.verify(dest)
+                self.assertTrue(info["verified"])
+                (dest / "extra.bin").write_bytes(b"oops")
+                with self.assertRaises(semantic.SemanticError):
+                    _model_fetch.verify(dest)
+
+
+class OpenAICompatibleEncoderTest(unittest.TestCase):
+    def test_endpoint_validation_and_index_sorting_and_store_integration(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import json
+        import threading
+        from discovery_weave.store import CaseIndex
+
+        seen_paths = []
+        vectors = {
+            "shuttle schedule": [1.0, 0.0],
+            "bus departure": [0.95, 0.05],
+            "mirror calibration": [0.0, 1.0],
+        }
+
+        class Stub(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                seen_paths.append(self.path)
+                n = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(n))
+                items = [
+                    {
+                        "index": i,
+                        "embedding": vectors.get(text, [0.5, 0.5]),
+                    }
+                    for i, text in enumerate(req["input"])
+                ]
+                # Return out-of-order to verify client sorts by index.
+                items.reverse()
+                packet = json.dumps({"data": items}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(packet)))
+                self.end_headers()
+                self.wfile.write(packet)
+
+        server = HTTPServer(("127.0.0.1", 0), Stub)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            enc = semantic.OpenAICompatibleEncoder(
+                f"http://127.0.0.1:{server.server_port}/v1",
+                "fictional-embed-v1",
+            )
+            self.assertTrue(enc.identity.startswith("dw-oai-embed:"))
+            self.assertEqual(enc.encode([]), [])
+            self.assertEqual(seen_paths, [])
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "case.sqlite3"
+                with CaseIndex(db_path) as writer:
+                    writer.ingest(
+                        "P1",
+                        [
+                            {
+                                "key": "d1",
+                                "title": "Bus",
+                                "status": "text",
+                                "passages": [{"locator": "p1", "text": "bus departure"}],
+                            },
+                            {
+                                "key": "d2",
+                                "title": "Optics",
+                                "status": "text",
+                                "passages": [{"locator": "p1", "text": "mirror calibration"}],
+                            },
+                        ],
+                    )
+                    res = writer.build_vectors(enc)
+                    self.assertEqual(res["added"], 2)
+                with CaseIndex(db_path, readonly=True) as reader:
+                    hits = reader.search("shuttle schedule", mode="semantic", encoder=enc)["results"]
+                    self.assertEqual(hits[0]["text"], "bus departure")
+            self.assertTrue(all(p == "/v1/embeddings" for p in seen_paths))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+
+        # Host policy enforcement
+        for bad_url, allow_priv in [
+            ("https://127.0.0.1:8000/v1", True),
+            ("http://8.8.8.8:8000/v1", True),
+            ("http://remote.example/v1", True),
+            ("http://169.254.169.254/v1", True),
+            ("http://ollama:11434/v1", False),
+            ("http://10.0.0.5:11434/v1", False),
+            ("http://127.0.0.1:8000/other", False),
+        ]:
+            with self.subTest(url=bad_url), self.assertRaises(semantic.SemanticError):
+                semantic.OpenAICompatibleEncoder(bad_url, "m", allow_private_host=allow_priv)
+
+        # Private/container host allowed with explicit opt-in
+        for ok_url in ("http://ollama:11434/v1", "http://10.0.0.5:11434/v1/embeddings"):
+            e = semantic.OpenAICompatibleEncoder(ok_url, "m", allow_private_host=True)
+            self.assertTrue(e.identity.startswith("dw-oai-embed:"))
+
 
 @unittest.skipUnless(
     os.environ.get("DISCOVERY_WEAVE_MODEL_DIR"),
