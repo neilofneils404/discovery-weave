@@ -15,6 +15,7 @@ import stat
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from . import _extract as ex
@@ -44,6 +45,84 @@ _MUTATION = "The approved input changed during intake."
 _LIMIT = "The approved input exceeds an intake limit."
 
 
+@dataclass(frozen=True)
+class IntakeLimits:
+    max_entries: int = MAX_ENTRIES
+    max_depth: int = MAX_DEPTH
+    max_file_bytes: int = MAX_FILE_BYTES
+    max_read_bytes: int = MAX_READ_BYTES
+    max_control_bytes: int = MAX_CONTROL_BYTES
+    max_control_rows: int = MAX_CONTROL_ROWS
+    max_documents: int = MAX_DOCUMENTS
+    max_delivered_chars: int = MAX_DELIVERED_CHARS
+    max_delivered_units: int = MAX_DELIVERED_UNITS
+    max_pdf_pages: int = ex.MAX_PDF_PAGES
+    pdf_timeout_seconds: int = 12
+    pdf_memory_bytes: int = 512 << 20
+    pdf_cpu_seconds: int = 8
+
+    @classmethod
+    def from_module(cls) -> IntakeLimits:
+        return cls(
+            max_entries=MAX_ENTRIES,
+            max_depth=MAX_DEPTH,
+            max_file_bytes=MAX_FILE_BYTES,
+            max_read_bytes=MAX_READ_BYTES,
+            max_control_bytes=MAX_CONTROL_BYTES,
+            max_control_rows=MAX_CONTROL_ROWS,
+            max_documents=MAX_DOCUMENTS,
+            max_delivered_chars=MAX_DELIVERED_CHARS,
+            max_delivered_units=MAX_DELIVERED_UNITS,
+            max_pdf_pages=ex.MAX_PDF_PAGES,
+        )
+
+    @classmethod
+    def for_profile(cls, profile: str) -> IntakeLimits:
+        if profile == "standard":
+            return cls.from_module()
+        if profile == "large":
+            return cls(
+                max_entries=250_000,
+                max_depth=64,
+                max_file_bytes=128 << 20,
+                max_read_bytes=4 << 30,
+                max_control_bytes=256 << 20,
+                max_control_rows=250_000,
+                max_documents=250_000,
+                max_delivered_chars=1 << 30,
+                max_delivered_units=1_000_000,
+                max_pdf_pages=2_000,
+                pdf_timeout_seconds=60,
+                pdf_memory_bytes=1 << 30,
+                pdf_cpu_seconds=45,
+            )
+        raise IntakeError("profile must be 'standard' or 'large'.")
+
+
+def _fd_mnt_id(fd: int) -> int | None:
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "r", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _same_mount(dir_fd: int, name: str, root_mnt_id: int | None) -> bool:
+    if root_mnt_id is None or not hasattr(os, "O_PATH"):
+        return False
+    try:
+        pfd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        return _fd_mnt_id(pfd) == root_mnt_id
+    finally:
+        os.close(pfd)
+
+
 def _fingerprint(s):
     return s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
@@ -68,9 +147,11 @@ def _root_fd(root: Path):
 class _Frozen:
     """Descriptor-anchored inventory. Caller must supply a quiescent, read-only tree."""
 
-    def __init__(self, fd):
+    def __init__(self, fd, limits: IntakeLimits | None = None):
         self.root = fd
         self.device = os.fstat(fd).st_dev
+        self.mnt_id = _fd_mnt_id(fd)
+        self.limits = limits or IntakeLimits.from_module()
         self.files = {}
         self.dirs = {(): _fingerprint(os.fstat(fd))}
         self.visited_dirs = {self.dirs[()][:2]}
@@ -79,12 +160,12 @@ class _Frozen:
         self.walk(fd, ())
 
     def walk(self, fd, prefix):
-        if len(prefix) > MAX_DEPTH:
+        if len(prefix) > self.limits.max_depth:
             raise IntakeError(_LIMIT)
         with os.scandir(fd) as entries:
             for entry in entries:
                 self.entries += 1
-                if self.entries > MAX_ENTRIES:
+                if self.entries > self.limits.max_entries:
                     raise IntakeError(_LIMIT)
                 name = entry.name
                 # Keys/JSON/SQLite use Unicode; no lossy byte-filename conversion.
@@ -94,9 +175,16 @@ class _Frozen:
                     raise IntakeError("An input name is not valid Unicode.") from None
                 path = prefix + (name,)
                 s = entry.stat(follow_symlinks=False)
-                if s.st_dev != self.device:
+                is_dir = stat.S_ISDIR(s.st_mode)
+                is_reg = stat.S_ISREG(s.st_mode)
+                if not (is_dir or is_reg):
+                    # No following symlinks; never open FIFOs, sockets or devices.
                     self.blocked.add(path)
-                elif stat.S_ISDIR(s.st_mode):
+                    continue
+                if s.st_dev != self.device and not _same_mount(fd, name, self.mnt_id):
+                    self.blocked.add(path)
+                    continue
+                if is_dir:
                     if (s.st_dev, s.st_ino) in self.visited_dirs:
                         raise IntakeError(
                             "The approved input contains repeated directory mounts."
@@ -110,11 +198,8 @@ class _Frozen:
                         self.walk(child, path)
                     finally:
                         os.close(child)
-                elif stat.S_ISREG(s.st_mode):
-                    self.files[path] = _fingerprint(s)
                 else:
-                    # No following symlinks; never open FIFOs, sockets or devices.
-                    self.blocked.add(path)
+                    self.files[path] = _fingerprint(s)
         if _fingerprint(os.fstat(fd)) != self.dirs[prefix]:
             raise IntakeError(_MUTATION)
 
@@ -139,14 +224,14 @@ class _Frozen:
 
     def read(self, path, *, control=False):
         size = self.files[path][3]
-        if size > MAX_FILE_BYTES:
+        if size > self.limits.max_file_bytes:
             raise ex.Held()
         self.work += size
-        if self.work > MAX_READ_BYTES:
+        if self.work > self.limits.max_read_bytes:
             raise IntakeError(_LIMIT)
         if control:
             self.controls += size
-            if self.controls > MAX_CONTROL_BYTES:
+            if self.controls > self.limits.max_control_bytes:
                 raise IntakeError(_LIMIT)
         with self.parent(path) as parent:
             self.check(path, parent)
@@ -186,7 +271,7 @@ class _Frozen:
 
     def count_row(self):
         self.control_rows += 1
-        if self.control_rows > MAX_CONTROL_ROWS:
+        if self.control_rows > self.limits.max_control_rows:
             raise IntakeError(_LIMIT)
 
     def reference(self, loadpath, raw):
@@ -201,7 +286,7 @@ class _Frozen:
         ):
             return None
         parts = tuple(p for p in value.split("/") if p != ".")
-        if not parts or len(parts) > MAX_DEPTH + 1:
+        if not parts or len(parts) > self.limits.max_depth + 1:
             return None
         candidates = {parts, loadpath[:-1] + parts}
         present = [p for p in candidates if p in self.files]
@@ -288,7 +373,12 @@ def _load_dat(tree, path, text, mode):
         else ","
     )
     quote = "þ" if delim == "\x14" else '"'
-    data = iter(ex.rows(text, delim, quote))
+    row_cap = (
+        tree.limits.max_control_rows + 1
+        if tree.limits.max_control_rows > MAX_CONTROL_ROWS
+        else None
+    )
+    data = iter(ex.rows(text, delim, quote, max_rows=row_cap))
     header = next(data, None)
     if header is None:
         raise IntakeError(_SCHEMA)
@@ -330,7 +420,12 @@ def _load_opt(tree, path, text):
     groups = []
     current = []
     expected = None
-    for row in ex.rows(text, ","):
+    row_cap = (
+        tree.limits.max_control_rows
+        if tree.limits.max_control_rows > MAX_CONTROL_ROWS
+        else None
+    )
+    for row in ex.rows(text, ",", max_rows=row_cap):
         if row == [""]:
             continue
         tree.count_row()
@@ -421,7 +516,15 @@ def _physical(tree, path):
         status, passages, info = "unsupported", [], {}
     else:
         try:
-            status, passages, info = ex.extract(suffix, tree.read(path))
+            status, passages, info = ex.extract(
+                suffix,
+                tree.read(path),
+                max_file_bytes=tree.limits.max_file_bytes,
+                max_pdf_pages=tree.limits.max_pdf_pages,
+                pdf_timeout=tree.limits.pdf_timeout_seconds,
+                pdf_memory_bytes=tree.limits.pdf_memory_bytes,
+                pdf_cpu_seconds=tree.limits.pdf_cpu_seconds,
+            )
         except ex.Held:
             status, passages, info = "held", [], {"reason": "file_policy_or_limit"}
     doc.update(status=status, passages=passages)
@@ -488,8 +591,23 @@ def _logical(tree, path, key, f, links, unresolved):
         text = inline
         meta["text_role"] = "inline"
     if text is not None:
+        max_text_chars = (
+            max(ex.MAX_TEXT_CHARS, tree.limits.max_file_bytes)
+            if tree.limits.max_file_bytes > (16 << 20)
+            else None
+        )
+        max_units = (
+            max(ex.MAX_UNITS, 200_000)
+            if tree.limits.max_file_bytes > (16 << 20)
+            else None
+        )
         try:
-            status, passages, _ = ex.document_text(text, "DAT document text")
+            status, passages, _ = ex.document_text(
+                text,
+                "DAT document text",
+                max_text_chars=max_text_chars,
+                max_units=max_units,
+            )
         except ValueError:
             doc["status"] = "held"
             meta["reason"] = "text_policy_or_limit"
@@ -501,18 +619,24 @@ def _logical(tree, path, key, f, links, unresolved):
 
 
 def iter_documents(
-    root: Path, production: str, *, text_mode: str | None = None
+    root: Path,
+    production: str,
+    *,
+    text_mode: str | None = None,
+    profile: str = "standard",
+    limits: IntakeLimits | None = None,
 ) -> Iterator[dict]:
     """Yield canonical source occurrences; exhaust inside one all-or-nothing transaction.
 
     `root` must be wholly approved for one audience and remain frozen for the
     *entire* iteration. Every ancestor is opened without following symlinks.
-    Recursion admits regular files on the root device, not symlinks, sockets,
-    devices, FIFOs or other-device mounts. This isn't a writing-process lock or
-    hostile-filesystem sandbox. Use a read-only mount: same-device bind mounts
-    and hard links belong to the approved tree. Inode/type/timestamps/size are
-    checked across inventory and reads, and rechecked before normal exhaustion.
-    A change or fatal budget failure can be reported after earlier yields.
+    Recursion admits regular files on the root device (or same Linux mount on
+    overlay filesystems), not symlinks, sockets, devices, FIFOs or other mounts.
+    This isn't a writing-process lock or hostile-filesystem sandbox. Use a
+    read-only mount: same-mount bind trees and hard links belong to the approved
+    tree. Inode/type/timestamps/size are checked across inventory and reads, and
+    rechecked before normal exhaustion. A change or fatal budget failure can be
+    reported after earlier yields.
 
     `production` is validated but not embedded in keys: the caller qualifies
     them. `file:<exact relative POSIX path>` and `dat:<JSON [relative loadfile,
@@ -549,7 +673,7 @@ def iter_documents(
     `unsupported` for unknown format/missing optional PDF reader; `held` for
     unavailable references or policy limits; `failed` for unreadable content.
     No parser messages or tracebacks are attached. Fixed limits are declared
-    at module top and in `_extract`; archive and PDF work are bounded separately.
+    at module top and in `_extract`, or selected via `profile='large'`.
     """
     if (
         not isinstance(production, str)
@@ -559,10 +683,11 @@ def iter_documents(
         raise IntakeError("A nonblank production label is required.")
     if text_mode not in (None, "path", "inline"):
         raise IntakeError("text_mode must be 'path', 'inline' or None.")
+    active_limits = limits if limits is not None else IntakeLimits.for_profile(profile)
     try:
         fd = _root_fd(root)
         try:
-            tree = _Frozen(fd)
+            tree = _Frozen(fd, limits=active_limits)
             records, groups = _controls(tree, text_mode)
             links, unresolved = _page_links(records, groups)
             physical = [
@@ -570,7 +695,7 @@ def iter_documents(
                 for p in sorted(tree.files)
                 if PurePosixPath(p[-1]).suffix.lower() not in (".dat", ".opt")
             ]
-            if len(physical) + len(records) > MAX_DOCUMENTS:
+            if len(physical) + len(records) > active_limits.max_documents:
                 raise IntakeError(_LIMIT)
             used_chars = used_units = 0
 
@@ -578,7 +703,10 @@ def iter_documents(
                 nonlocal used_chars, used_units
                 used_chars += sum(len(p["text"]) for p in doc["passages"])
                 used_units += len(doc["passages"])
-                if used_chars > MAX_DELIVERED_CHARS or used_units > MAX_DELIVERED_UNITS:
+                if (
+                    used_chars > active_limits.max_delivered_chars
+                    or used_units > active_limits.max_delivered_units
+                ):
                     raise IntakeError(_LIMIT)
                 return doc
 

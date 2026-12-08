@@ -8,12 +8,12 @@ operator + one complete approved delivery
     -> store.CaseIndex.ingest(...)     an additive transaction for that production
         -> SQLite catalog + passages + FTS5
         -> optional local embedding vectors, kept in the same case database
-    -> search / literal / bates / read / status
-        -> CLI, direct Python, or a fixed-case HTTP tool server
+    -> search / literal / bates / read / document / documents / status
+        -> CLI, direct Python, or a fixed-case HTTP OpenAPI + MCP tool server
             -> optional tool-capable local chat model and its chosen front end
 ```
 
-`src/discovery_weave/intake.py` owns input interpretation. `store.py` owns record identity, current evidence, query scope and the embedded indexes. `semantic.py` owns the pinned local encoder and the meaning of a vector. `http.py` owns the authenticated read-only contract; `cli.py` owns operator commands; `demo.py` generates the reference deliveries. `examples/` contains replaceable clients; model runners never belong to intake. `scripts/smoke.py` is a small integration acceptance test, not a benchmark.
+`src/discovery_weave/intake.py` owns input interpretation and limit profiles. `store.py` owns record identity, current evidence, query scope and the embedded indexes. `semantic.py` owns the pinned local CPU encoder and optional local `/v1/embeddings` client; `_model_fetch.py` owns explicit model setup/verification. `http.py` and `mcp.py` own the authenticated read-only HTTP/OpenAPI/MCP contracts; `cli.py` owns operator commands; `demo.py` generates the reference deliveries. `examples/` contains replaceable clients; model runners never belong to intake. `scripts/smoke.py` is a small integration acceptance test, not a benchmark.
 
 Keep locators in evidence units: a member/paragraph for a document or workbook cell/row where supported, a native PDF page when extracted by page, and a document or released Bates range when the only evidence is supplied document text. A source card should expose the exact passage given to the model. Map it separately to an authorized original viewer if you have one. Do not silently upgrade a locator's precision.
 

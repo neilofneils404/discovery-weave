@@ -4,38 +4,54 @@ Use semantic search to find differently worded passages. Use keyword or literal 
 
 ## Set up once
 
-From this source checkout, in a virtual environment on Linux x86-64 with AVX2:
+### Option A: Built-in pinned CPU encoder (`all-MiniLM-L6-v2`)
+
+From a virtual environment on Linux x86-64 with AVX2:
 
 ```sh
 python -m pip install '.[semantic]'
 MODEL_DIR="$HOME/.local/share/discovery-weave/minilm-l6-v2-int8"
 mkdir -p "$(dirname "$MODEL_DIR")"
-python scripts/fetch_model.py "$MODEL_DIR"
+discovery-weave model install "$MODEL_DIR"
+discovery-weave model verify "$MODEL_DIR"
 ```
 
-Use a dedicated, operator-controlled directory **outside the checkout, the input tree and the case**. The installer creates the last directory if needed. It fetches only the tokenizer and the quantized graph listed below: **23,513,036 bytes** in total. No Hugging Face account, access token, shared model cache, GPU, PyTorch, or chat model is needed. The model is not bundled with the project.
+(`python scripts/fetch_model.py "$MODEL_DIR"` remains equivalent from a source checkout.) Use a dedicated, operator-controlled directory **outside the checkout, the input tree and the case**. The installer creates the last directory if needed. It fetches only the tokenizer and the quantized graph listed below: **23,513,036 bytes** in total. No Hugging Face account, access token, shared model cache, GPU, PyTorch, or chat model is needed. The model is not bundled with the project.
 
-An empty directory can be populated; an already complete directory can be verified without network or rewrites. Extra names, missing members in a nonempty directory, symlinks, multiply linked files, wrong sizes and digest mismatches are refused. No existing file is replaced or deleted. If a write was interrupted and left a partial pair, use a different empty directory; the command does not repair unverified files. Do not modify or rename the directory during installation. If the machine is offline, perform setup on a connected staging machine and copy **just these two files** into a new directory; repeat the command there for offline verification. Stage the Python dependency wheels separately if needed.
+An empty directory can be populated; an already complete directory can be verified offline without network or rewrites. Extra names, missing members in a nonempty directory, symlinks, multiply linked files, wrong sizes and digest mismatches are refused. No existing file is replaced or deleted. If a write was interrupted and left a partial pair, use a different empty directory; the command does not repair unverified files. Do not modify or rename the directory during installation. If the machine is offline, perform setup on a connected staging machine and copy **just these two files** into a new directory; run `discovery-weave model verify "$MODEL_DIR"` there for offline verification. Stage the Python dependency wheels separately if needed.
 
 The local inference fixture has run with CPython **3.12.3** and **3.14.9**, `onnxruntime==1.31.0` (CPU), `tokenizers==0.23.3`, `numpy==2.5.4`. These three exact PyPI versions were used for inference, not just declared in packaging. This does not qualify every supported Python/CPU combination.
+
+### Option B: Existing local `/v1/embeddings` server (Ollama, vLLM, llama.cpp)
+
+If your office already hosts an embedding model locally (zero extra Python dependencies required):
+
+```sh
+discovery-weave embed --case "$CASE" --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
+discovery-weave search --case "$CASE" --mode hybrid --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text 'shuttle departure'
+```
+
+`OpenAICompatibleEncoder` accepts only plain `http://` URLs targeting `/v1` or `/v1/embeddings` on loopback (`127.0.0.1`, `::1`, `localhost`), or private RFC1918 / single-label Docker service hostnames when `--allow-private-embed-host` is explicitly passed. Public/remote URLs and link-local addresses are refused. Its `identity` binds the model name and protocol so incompatible vectors are never mixed in one index.
 
 ## Use it without network
 
 For an initialized case with at least one indexed passage (`CASE` is its operator-selected directory):
 
 ```sh
-discovery-weave embed --case "$CASE" --model-dir "$MODEL_DIR"
+discovery-weave embed --case "$CASE" --model-dir "$MODEL_DIR" --checkpoint 16
 discovery-weave search --case "$CASE" --mode semantic --model-dir "$MODEL_DIR" 'When did the bus leave?'
 discovery-weave search --case "$CASE" --mode hybrid --model-dir "$MODEL_DIR" 'shuttle departure'
 ```
 
-In Python, `LocalEncoder(model_dir).encode([text, ...])` returns one 384-component, L2-normalized vector per string, in input order. Reuse the encoder instance for multiple calls. Its `identity` fingerprints the verified artifact digests and revision, window/pooling policy, CPU provider and the three library versions, not the directory name. Use `embed` to fill missing vectors for the same identity. To change identities, restore the original software/model pair or build a new case index; `embed` will not mix or replace incompatible vectors. A moved but otherwise identical model directory does not change the identity.
+`--checkpoint 16` (the default for `embed` and `ingest`) commits every 16 batches so interrupted jobs on large cases can resume cleanly without re-encoding completed passages; pass `--checkpoint 0` for a single all-or-nothing transaction. When `numpy` is installed, semantic cosine scoring runs vectorized in bounded chunks; base lexical workflows never import NumPy or ONNX Runtime.
 
-Construction verifies the exact local bytes and passes those bytes, not reopenable filenames, to the tokenizer and ONNX Runtime. The encoder has no network or downloader path, uses only `CPUExecutionProvider`, disables ONNX telemetry and profiling, and does not log queries, passages or embeddings. Dependency/model installation is a separate, explicit network action. Search results, shell arguments and downstream client logs are separate disclosure surfaces; embeddings and indexes remain sensitive. Keyword search does not construct the encoder or import any of the three ML libraries.
+In Python, `LocalEncoder(model_dir, threads=None).encode([text, ...])` returns one 384-component, L2-normalized vector per string, in input order (defaulting `intra_op_num_threads` to `min(4, os.cpu_count() or 1)`, configurable via `--threads`). Reuse the encoder instance for multiple calls. Its `identity` fingerprints the verified artifact digests and revision, window/pooling policy, CPU provider and the three library versions, not the directory name. Use `embed` to fill missing vectors for the same identity. To change identities, restore the original software/model pair or build a new case index; `embed` will not mix or replace incompatible vectors. A moved but otherwise identical model directory does not change the identity.
+
+Construction of `LocalEncoder` verifies the exact local bytes and passes those bytes, not reopenable filenames, to the tokenizer and ONNX Runtime. It has no network or downloader path, uses only `CPUExecutionProvider`, disables ONNX telemetry and profiling, and does not log queries, passages or embeddings. Dependency/model installation is a separate, explicit network action. Search results, shell arguments and downstream client logs are separate disclosure surfaces; embeddings and indexes remain sensitive. Keyword search does not construct the encoder or import any of the three ML libraries.
 
 ### Long passages
 
-The publisher configures this model for up to 256 positions. This adapter **does not silently cut off the tail**. It disables the tokenizer file's saved truncation and padding, tokenizes the entire string, and passes at most 254 content wordpieces plus `[CLS]` and `[SEP]` to the graph at a time. Consecutive windows overlap by 32 content pieces for context. Each original token's first contextual embedding contributes once to the mean; repeated overlap is not pooled twice. The first `[CLS]` and last `[SEP]` contribute once. Empty text therefore has a defined two-token encoding. There is no padding in the mean. The final average is accumulated in float64 and L2-normalized. Queries and passages use the same procedure.
+The publisher configures MiniLM for up to 256 positions. This adapter **does not silently cut off the tail**. It disables the tokenizer file's saved truncation and padding, tokenizes the entire string, and passes at most 254 content wordpieces plus `[CLS]` and `[SEP]` to the graph at a time. Consecutive windows overlap by 32 content pieces for context. Each original token's first contextual embedding contributes once to the mean; repeated overlap is not pooled twice. The first `[CLS]` and last `[SEP]` contribute once. Empty text therefore has a defined two-token encoding. There is no padding in the mean. The final average is accumulated in float64 and L2-normalized. Queries and passages use the same procedure.
 
 Inputs over **131,072 Unicode characters per string** are refused before tokenization; split them into smaller, citable passages. Even for accepted inputs, separate windows do not attend to the entire document and averaging can dilute a short relevant clause. This is not a substitute for extraction coverage, good passage boundaries or a literal scan.
 

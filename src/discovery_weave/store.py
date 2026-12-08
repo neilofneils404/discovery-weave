@@ -98,7 +98,8 @@ _UPSERT = """INSERT INTO documents(document_id,production,source_key,title,statu
 _FROM = """ FROM passages p JOIN documents d ON d.document_id=p.document_id
             JOIN passage_text ON passage_text.rowid=p.rid """
 _CARD = (
-    "p.passage_id, p.document_id, p.locator, passage_text.text, d.production, d.title"
+    "p.passage_id, p.document_id, p.position, p.locator, passage_text.text, "
+    "d.production, d.title, d.bates_start, d.bates_end, d.custodian"
 )
 _DOC = "d.document_id, d.production, d.source_key AS key, d.title, d.status, d.bates_start, d.bates_end, d.custodian, d.metadata"
 
@@ -216,10 +217,29 @@ def _limit(value: int) -> int:
     return value
 
 
-def _scope(production: str | None) -> tuple[str, tuple]:
-    if production is None:
-        return "", ()
-    return " AND d.production=?", (_text(production, "production"),)
+def _contains_ci(text, folded_needle: str) -> int:
+    if isinstance(text, str) and folded_needle in text.casefold():
+        return 1
+    return 0
+
+
+def _scope(
+    production: str | None = None,
+    document_id: str | None = None,
+    custodian: str | None = None,
+) -> tuple[str, tuple]:
+    clauses: list[str] = []
+    params: list[str] = []
+    if production is not None:
+        clauses.append(" AND d.production=?")
+        params.append(_text(production, "production"))
+    if document_id is not None:
+        clauses.append(" AND d.document_id=?")
+        params.append(_text(document_id, "document_id"))
+    if custodian is not None:
+        clauses.append(" AND d.custodian=?")
+        params.append(_text(custodian, "custodian"))
+    return "".join(clauses), tuple(params)
 
 
 def _json(value) -> str:
@@ -428,11 +448,18 @@ class _VectorWriter:
         self.pending: list[tuple[int, str]] = []
         self.added = self.batches = 0
 
-    def add_missing(self, did: str | None = None) -> None:
+    def add_missing(
+        self, did: str | None = None, *, max_batches: int | None = None
+    ) -> bool:
+        hit_limit = False
         for row in _missing(self.db, did):
             self.pending.append(row)
             if len(self.pending) == ENCODE_BATCH_SIZE:
                 self.flush()
+                if max_batches is not None and self.batches >= max_batches:
+                    hit_limit = True
+                    break
+        return hit_limit
 
     def flush(self) -> None:
         if not self.pending:
@@ -458,8 +485,13 @@ class _VectorWriter:
         self.pending.clear()
 
 
-def _coverage(db: sqlite3.Connection, production: str | None) -> dict:
-    scope, params = _scope(production)
+def _coverage(
+    db: sqlite3.Connection,
+    production: str | None = None,
+    document_id: str | None = None,
+    custodian: str | None = None,
+) -> dict:
+    scope, params = _scope(production, document_id, custodian)
     eligible, embedded = db.execute(
         "SELECT count(*),count(v.rid) FROM passages p JOIN documents d ON d.document_id=p.document_id "
         "LEFT JOIN vectors v ON v.rid=p.rid WHERE p.eligible=1" + scope,
@@ -476,7 +508,12 @@ def _coverage(db: sqlite3.Connection, production: str | None) -> dict:
 
 
 def _keyword(
-    db: sqlite3.Connection, query: str, limit: int, production: str | None
+    db: sqlite3.Connection,
+    query: str,
+    limit: int,
+    production: str | None = None,
+    document_id: str | None = None,
+    custodian: str | None = None,
 ) -> list[tuple[str, float]]:
     # Let unicode61, not Python's sometimes-expanding casefold(), normalize
     # both sides. A query copied from a passage must keep its token spelling.
@@ -490,7 +527,7 @@ def _keyword(
     # Bound MATCH alone does not disable the FTS query language. Supply only
     # literal tokens, joined by this implementation's any-term operator.
     expression = " OR ".join('"' + term + '"' for term in terms)
-    scope, params = _scope(production)
+    scope, params = _scope(production, document_id, custodian)
     return [
         (pid, -cost)
         for pid, cost in db.execute(
@@ -511,6 +548,9 @@ def _semantic(
     production: str | None,
     encoder: Encoder | None,
     coverage: dict,
+    *,
+    document_id: str | None = None,
+    custodian: str | None = None,
 ) -> list[tuple[str, float]]:
     if encoder is None:
         raise VectorError("No query encoder was supplied.")
@@ -519,16 +559,58 @@ def _semantic(
     if _identity(encoder) != coverage["encoder_identity"]:
         raise VectorError("Query encoder identity does not match the indexed vectors.")
     direction = _unit(_encode(encoder, [query])[0], coverage["dimensions"])
-    layout = struct.Struct(f"<{len(direction)}f")
-    scope, params = _scope(production)
-    rows = db.execute(
+    dims = len(direction)
+    layout = struct.Struct(f"<{dims}f")
+    scope, params = _scope(production, document_id, custodian)
+    cursor = db.execute(
         "SELECT p.passage_id,v.coordinates,v.norm FROM vectors v JOIN passages p ON p.rid=v.rid "
         "JOIN documents d ON d.document_id=p.document_id WHERE 1=1" + scope,
         params,
     )
+    # Lazy optional NumPy acceleration strictly inside semantic search; base lexical
+    # execution must never attempt to import ML libraries.
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+
+    if np is not None:
+        q_vec = np.asarray(direction, dtype=np.float64)
+        top: list[tuple[str, float]] = []
+        while True:
+            chunk = cursor.fetchmany(4096)
+            if not chunk:
+                break
+            pids: list[str] = []
+            blobs: list[bytes] = []
+            norms: list[float] = []
+            for pid, blob, norm in chunk:
+                if (
+                    not isinstance(blob, (bytes, bytearray, memoryview))
+                    or len(blob) != layout.size
+                    or not math.isfinite(norm)
+                    or norm <= 0
+                ):
+                    raise IndexFormatError("Invalid stored vector.")
+                pids.append(pid)
+                blobs.append(bytes(blob))
+                norms.append(float(norm))
+            mat = (
+                np.frombuffer(b"".join(blobs), dtype="<f4")
+                .reshape(len(blobs), dims)
+                .astype(np.float64)
+            )
+            norms_arr = np.asarray(norms, dtype=np.float64)
+            cosines = (mat @ q_vec) / norms_arr
+            if not np.all(np.isfinite(cosines)):
+                raise IndexFormatError("Invalid stored cosine.")
+            np.clip(cosines, -1.0, 1.0, out=cosines)
+            candidates = chain(top, zip(pids, cosines.tolist()))
+            top = heapq.nsmallest(limit, candidates, key=lambda pair: (-pair[1], pair[0]))
+        return top
 
     def scored():
-        for pid, blob, norm in rows:
+        for pid, blob, norm in cursor:
             if len(blob) != layout.size or not math.isfinite(norm) or norm <= 0:
                 raise IndexFormatError("Invalid stored vector.")
             cosine = (
@@ -603,6 +685,7 @@ class CaseIndex:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA temp_store=MEMORY")
+            db.create_function("dw_contains_ci", 2, _contains_ci, deterministic=True)
             if readonly:
                 db.execute("PRAGMA query_only=ON")
             if created is not None:
@@ -664,15 +747,49 @@ class CaseIndex:
                 writer.flush()
         return counts
 
-    def build_vectors(self, encoder: Encoder) -> dict:
-        """Backfill only missing nonblank passages, atomically, without originals."""
+    def build_vectors(
+        self,
+        encoder: Encoder,
+        *,
+        checkpoint_batches: int = 0,
+        on_progress=None,
+    ) -> dict:
+        """Backfill missing nonblank passages without originals.
+
+        With checkpoint_batches=0 (default), runs as one atomic transaction.
+        With checkpoint_batches>0, commits after each checkpoint window so long
+        runs can be resumed safely after interruption.
+        """
         self._writable()
-        with _transaction(self._db, write=True):
-            writer = _VectorWriter(self._db, encoder)
-            writer.add_missing()
-            writer.flush()
+        if type(checkpoint_batches) is not int or checkpoint_batches < 0:
+            raise ValueError("checkpoint_batches must be a nonnegative integer.")
+        if checkpoint_batches == 0:
+            with _transaction(self._db, write=True):
+                writer = _VectorWriter(self._db, encoder)
+                writer.add_missing()
+                writer.flush()
+                coverage = _coverage(self._db, None)
+            if on_progress is not None:
+                on_progress(writer.added, writer.added)
+            return {"added": writer.added, "batches": writer.batches, **coverage}
+        with _transaction(self._db):
+            initial_missing = _coverage(self._db, None)["missing_passages"]
+        total_added = total_batches = 0
+        while True:
+            with _transaction(self._db, write=True):
+                writer = _VectorWriter(self._db, encoder)
+                hit_limit = writer.add_missing(max_batches=checkpoint_batches)
+                if not hit_limit:
+                    writer.flush()
+            total_added += writer.added
+            total_batches += writer.batches
+            if on_progress is not None and writer.added:
+                on_progress(total_added, initial_missing)
+            if not hit_limit or writer.added == 0:
+                break
+        with _transaction(self._db):
             coverage = _coverage(self._db, None)
-        return {"added": writer.added, "batches": writer.batches, **coverage}
+        return {"added": total_added, "batches": total_batches, **coverage}
 
     def search(
         self,
@@ -682,6 +799,8 @@ class CaseIndex:
         limit: int = 10,
         encoder: Encoder | None = None,
         production: str | None = None,
+        document_id: str | None = None,
+        custodian: str | None = None,
     ) -> dict:
         """Rank indexed passages using BM25, cosine, or reciprocal rank fusion.
 
@@ -699,15 +818,22 @@ class CaseIndex:
         coverage = None
         with _transaction(self._db):
             ranked = (
-                _keyword(self._db, query, window, production)
+                _keyword(self._db, query, window, production, document_id, custodian)
                 if mode != "semantic"
                 else []
             )
             if mode != "keyword":
-                coverage = _coverage(self._db, production)
+                coverage = _coverage(self._db, production, document_id, custodian)
                 try:
                     dense = _semantic(
-                        self._db, query, window, production, encoder, coverage
+                        self._db,
+                        query,
+                        window,
+                        production,
+                        encoder,
+                        coverage,
+                        document_id=document_id,
+                        custodian=custodian,
                     )
                 except VectorError as exc:
                     effective = "keyword" if mode == "hybrid" else "unavailable"
@@ -757,8 +883,11 @@ class CaseIndex:
         limit: int = 20,
         production: str | None = None,
         offset: int = 0,
+        case_sensitive: bool = True,
+        document_id: str | None = None,
+        custodian: str | None = None,
     ) -> dict:
-        """Count case-sensitive substring matches per passage, never across passages.
+        """Count substring matches per passage, never across passages.
 
         The scan covers the scope; ``complete`` says this one page contains all
         matching passages. Follow ``next_offset`` without intervening writes to
@@ -768,13 +897,21 @@ class CaseIndex:
         _limit(limit)
         if type(offset) is not int or not 0 <= offset < 2**63:
             raise ValueError("offset must be a nonnegative SQLite integer.")
-        scope, params = _scope(production)
+        if type(case_sensitive) is not bool:
+            raise ValueError("case_sensitive must be a boolean.")
+        scope, params = _scope(production, document_id, custodian)
+        predicate = (
+            "instr(passage_text.text,?)>0"
+            if case_sensitive
+            else "dw_contains_ci(passage_text.text,?)=1"
+        )
+        needle = phrase if case_sensitive else phrase.casefold()
         with _transaction(self._db):
             eligible, scanned, matched = self._db.execute(
-                "SELECT count(*),count(passage_text.rowid),count(CASE WHEN instr(passage_text.text,?)>0 THEN 1 END) "
+                f"SELECT count(*),count(passage_text.rowid),count(CASE WHEN {predicate} THEN 1 END) "
                 "FROM passages p JOIN documents d ON d.document_id=p.document_id "
                 "LEFT JOIN passage_text ON passage_text.rowid=p.rid WHERE 1=1" + scope,
-                (phrase, *params),
+                (needle, *params),
             ).fetchone()
             if scanned != eligible:
                 raise IndexFormatError(
@@ -784,17 +921,17 @@ class CaseIndex:
                 "SELECT "
                 + _CARD
                 + _FROM
-                + "WHERE instr(passage_text.text,?)>0"
+                + f"WHERE {predicate}"
                 + scope
                 + " ORDER BY d.production,d.source_key,p.position LIMIT ? OFFSET ?",
-                (phrase, *params, limit, offset),
+                (needle, *params, limit, offset),
             )
             results = [dict(row) for row in rows]
         complete = matched == len(results)
         return {
             "results": results,
             "scope": "indexed passages",
-            "case_sensitive": True,
+            "case_sensitive": case_sensitive,
             "scan_complete": True,
             "eligible_passages": eligible,
             "scanned_passages": scanned,
@@ -811,17 +948,163 @@ class CaseIndex:
             else ["All scoped passages were scanned; this result page omits matches."],
         }
 
-    def read(self, passage_id: str) -> dict | None:
-        """Open one current citation with document metadata; a superseded ID returns None."""
-        row = self._db.execute(
-            "SELECT "
-            + _DOC
-            + ",p.passage_id,p.position,p.locator,passage_text.text"
-            + _FROM
-            + "WHERE p.passage_id=?",
-            (passage_id,),
-        ).fetchone()
-        return None if row is None else _document_result(row)
+    def read(
+        self, passage_id: str, *, before: int = 0, after: int = 0
+    ) -> dict | None:
+        """Open one current citation with document metadata; optionally include neighbor passages."""
+        if type(before) is not int or not 0 <= before <= 10:
+            raise ValueError("before must be an integer from 0 through 10.")
+        if type(after) is not int or not 0 <= after <= 10:
+            raise ValueError("after must be an integer from 0 through 10.")
+        with _transaction(self._db):
+            row = self._db.execute(
+                "SELECT "
+                + _DOC
+                + ",p.passage_id,p.position,p.locator,passage_text.text"
+                + _FROM
+                + "WHERE p.passage_id=?",
+                (passage_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            result = _document_result(row)
+            if before or after:
+                did = result["document_id"]
+                pos = result["position"]
+                prev_rows = (
+                    list(
+                        reversed(
+                            [
+                                dict(r)
+                                for r in self._db.execute(
+                                    "SELECT p.passage_id,p.position,p.locator,passage_text.text"
+                                    + _FROM
+                                    + "WHERE p.document_id=? AND p.position<? "
+                                    "ORDER BY p.position DESC LIMIT ?",
+                                    (did, pos, before),
+                                )
+                            ]
+                        )
+                    )
+                    if before
+                    else []
+                )
+                next_rows = (
+                    [
+                        dict(r)
+                        for r in self._db.execute(
+                            "SELECT p.passage_id,p.position,p.locator,passage_text.text"
+                            + _FROM
+                            + "WHERE p.document_id=? AND p.position>? "
+                            "ORDER BY p.position ASC LIMIT ?",
+                            (did, pos, after),
+                        )
+                    ]
+                    if after
+                    else []
+                )
+                result["before"] = prev_rows
+                result["after"] = next_rows
+            return result
+
+    def document(
+        self, document_id: str, *, start: int = 0, limit: int = 10
+    ) -> dict | None:
+        """Read sequential passages from one catalogued document by position."""
+        _text(document_id, "document_id")
+        _limit(limit)
+        if type(start) is not int or not 0 <= start < 2**63:
+            raise ValueError("start must be a nonnegative SQLite integer.")
+        with _transaction(self._db):
+            doc_row = self._db.execute(
+                "SELECT " + _DOC + " FROM documents d WHERE d.document_id=?",
+                (document_id,),
+            ).fetchone()
+            if doc_row is None:
+                return None
+            total = self._db.execute(
+                "SELECT count(*) FROM passages WHERE document_id=?",
+                (document_id,),
+            ).fetchone()[0]
+            rows = self._db.execute(
+                "SELECT p.passage_id,p.position,p.locator,passage_text.text "
+                "FROM passages p JOIN passage_text ON passage_text.rowid=p.rid "
+                "WHERE p.document_id=? AND p.position>=? "
+                "ORDER BY p.position ASC LIMIT ?",
+                (document_id, start, limit + 1),
+            ).fetchall()
+            has_more = len(rows) > limit
+            passages = [dict(r) for r in rows[:limit]]
+            next_start = passages[-1]["position"] + 1 if has_more and passages else None
+            doc = _document_result(doc_row)
+            doc.update(
+                total_passages=total,
+                start=start,
+                returned=len(passages),
+                next_start=next_start,
+                complete=(len(passages) == total),
+                passages=passages,
+            )
+            return doc
+
+    def documents(
+        self,
+        *,
+        production: str | None = None,
+        status: str | None = None,
+        custodian: str | None = None,
+        title_contains: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict:
+        """List catalogued documents with optional production, status, custodian or title filters."""
+        _limit(limit)
+        if type(offset) is not int or not 0 <= offset < 2**63:
+            raise ValueError("offset must be a nonnegative SQLite integer.")
+        clauses: list[str] = []
+        params: list[object] = []
+        if production is not None:
+            clauses.append(" AND d.production=?")
+            params.append(_text(production, "production"))
+        if status is not None:
+            clauses.append(" AND d.status=?")
+            params.append(_text(status, "status"))
+        if custodian is not None:
+            clauses.append(" AND d.custodian=?")
+            params.append(_text(custodian, "custodian"))
+        if title_contains is not None:
+            clauses.append(" AND dw_contains_ci(d.title,?)=1")
+            params.append(_query(title_contains).casefold())
+        where = "".join(clauses)
+        with _transaction(self._db):
+            total = self._db.execute(
+                "SELECT count(*) FROM documents d WHERE 1=1" + where,
+                tuple(params),
+            ).fetchone()[0]
+            rows = self._db.execute(
+                "SELECT "
+                + _DOC
+                + ", (SELECT count(*) FROM passages p WHERE p.document_id=d.document_id) AS passage_count"
+                + ", (SELECT p.passage_id FROM passages p WHERE p.document_id=d.document_id "
+                "ORDER BY p.position LIMIT 1) AS first_passage_id "
+                "FROM documents d WHERE 1=1"
+                + where
+                + " ORDER BY d.production,d.source_key LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+            results = [_document_result(row) for row in rows]
+        complete = total == len(results)
+        return {
+            "results": results,
+            "scope": "catalogued documents",
+            "total_documents": total,
+            "returned": len(results),
+            "offset": offset,
+            "next_offset": offset + len(results)
+            if offset + len(results) < total
+            else None,
+            "complete": complete,
+        }
 
     def bates(
         self, identifier: str, *, production: str | None = None, limit: int = 20
@@ -865,7 +1148,7 @@ class CaseIndex:
         }
 
     def status(self) -> dict:
-        """Catalogue counts, document dispositions, and scoped-to-this-case vector coverage."""
+        """Catalogue counts, document dispositions, per-production breakdown, and vector coverage."""
         with _transaction(self._db):
             documents, productions = self._db.execute(
                 "SELECT count(*),count(DISTINCT production) FROM documents"
@@ -877,11 +1160,58 @@ class CaseIndex:
             )
             passages = self._db.execute("SELECT count(*) FROM passages").fetchone()[0]
             coverage = _coverage(self._db, None)
+            prod_rows = self._db.execute(
+                "SELECT d.production, count(*) AS docs "
+                "FROM documents d GROUP BY d.production ORDER BY d.production"
+            ).fetchall()
+            prod_status_rows = self._db.execute(
+                "SELECT production, status, count(*) FROM documents "
+                "GROUP BY production, status ORDER BY production, status"
+            ).fetchall()
+            prod_passage_rows = self._db.execute(
+                "SELECT d.production, count(p.rid) AS total_p, count(v.rid) AS emb_p "
+                "FROM documents d LEFT JOIN passages p ON p.document_id=d.document_id "
+                "LEFT JOIN vectors v ON v.rid=p.rid "
+                "GROUP BY d.production ORDER BY d.production"
+            ).fetchall()
+            passage_map = {
+                row["production"]: (row["total_p"], row["emb_p"])
+                for row in prod_passage_rows
+            }
+            by_production: dict[str, dict] = {}
+            for row in prod_rows:
+                prod = row["production"]
+                total_p, emb_p = passage_map.get(prod, (0, 0))
+                by_production[prod] = {
+                    "documents": row["docs"],
+                    "passages": total_p,
+                    "embedded_passages": emb_p,
+                    "by_status": {},
+                }
+            for prod, st, cnt in prod_status_rows:
+                by_production[prod]["by_status"][st] = cnt
+            pdfs_unextracted = 0
+            unsupported_by_format: dict[str, int] = {}
+            for st, raw_meta in self._db.execute(
+                "SELECT status, metadata FROM documents "
+                "WHERE status IN ('partial', 'metadata_only', 'unsupported', 'held', 'failed')"
+            ):
+                meta = json.loads(raw_meta)
+                if st == "unsupported":
+                    fmt = str(meta.get("format") or "other")
+                    unsupported_by_format[fmt] = unsupported_by_format.get(fmt, 0) + 1
+                if meta.get("pages_without_native_text", 0) > 0:
+                    pdfs_unextracted += 1
         return {
             "productions": productions,
             "documents": documents,
             "passages": passages,
             "by_status": statuses,
+            "by_production": by_production,
+            "coverage_gaps": {
+                "pdfs_with_unextracted_pages": pdfs_unextracted,
+                "unsupported_by_format": dict(sorted(unsupported_by_format.items())),
+            },
             "vectors": coverage["embedded_passages"],
             "vector_coverage": coverage,
         }

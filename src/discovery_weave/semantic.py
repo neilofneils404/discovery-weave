@@ -5,10 +5,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import http.client
+import ipaddress
 import json
+import math
+from numbers import Real
 import os
 from pathlib import Path
+import re
 import stat
+from urllib.parse import urlsplit
 
 
 class SemanticError(ValueError):
@@ -141,7 +147,11 @@ def _identity(versions: tuple[str, str, str]) -> str:
 class LocalEncoder:
     """Encode in caller order with one CPU session; never discover or fetch a model."""
 
-    def __init__(self, model_dir: str | os.PathLike[str]):
+    def __init__(
+        self, model_dir: str | os.PathLike[str], *, threads: int | None = None
+    ):
+        if threads is not None and (type(threads) is not int or not 1 <= threads <= 64):
+            raise SemanticError("threads must be an integer from 1 through 64")
         with _model_directory(model_dir) as directory:
             files = _read_assets(directory)
         try:
@@ -155,7 +165,10 @@ class LocalEncoder:
 
         ort.disable_telemetry_events()
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = (
+            threads if threads is not None else min(4, os.cpu_count() or 1)
+        )
+        opts.inter_op_num_threads = 1
         opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         opts.enable_profiling = False
         opts.log_severity_level = 4
@@ -226,3 +239,165 @@ class LocalEncoder:
         if not np.isfinite(norm) or norm == 0:
             raise SemanticError("invalid local embedding norm")
         return (mean / norm).tolist()
+
+
+_SINGLE_LABEL_HOST = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+class OpenAICompatibleEncoder:
+    """Stdlib-only client for a local OpenAI-compatible /v1/embeddings endpoint (Ollama, vLLM, etc.)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        *,
+        allow_private_host: bool = False,
+        timeout: float = 120.0,
+    ):
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise SemanticError("embedding base_url must be a nonblank string")
+        if (
+            not isinstance(model, str)
+            or not model.strip()
+            or len(model) > 256
+            or "\x00" in model
+        ):
+            raise SemanticError("a valid embedding model name is required")
+        if (
+            not isinstance(timeout, Real)
+            or type(timeout) is bool
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise SemanticError("timeout must be a positive finite number")
+        try:
+            parsed = urlsplit(base_url)
+            port = parsed.port
+        except ValueError:
+            raise SemanticError("invalid embedding endpoint URL") from None
+        if (
+            parsed.scheme != "http"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or not parsed.hostname
+        ):
+            raise SemanticError("embedding endpoint must be a plain http:// URL")
+        clean_path = parsed.path.rstrip("/")
+        if clean_path not in ("/v1", "/v1/embeddings"):
+            raise SemanticError(
+                "embedding endpoint path must be /v1 or /v1/embeddings"
+            )
+        host = parsed.hostname
+        is_loopback = host in ("127.0.0.1", "::1", "localhost")
+        if not is_loopback:
+            if not allow_private_host:
+                raise SemanticError(
+                    "embedding endpoint must be local loopback (or private/container host with explicit opt-in)"
+                )
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                if not _SINGLE_LABEL_HOST.fullmatch(host):
+                    raise SemanticError(
+                        "embedding endpoint host must be loopback, private IP, or single-label container name"
+                    ) from None
+            else:
+                if (
+                    not (addr.is_private or addr.is_loopback)
+                    or addr.is_link_local
+                    or addr.is_unspecified
+                    or addr.is_multicast
+                ):
+                    raise SemanticError(
+                        "embedding endpoint IP must be loopback or private"
+                    )
+        self._host = host
+        self._port = port if port is not None else 80
+        self._path = "/v1/embeddings"
+        self._model = model
+        self._timeout = float(timeout)
+        profile = {"model": model, "protocol": "openai-embeddings/v1"}
+        encoded = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode(
+            "ascii"
+        )
+        self._identity = "dw-oai-embed:" + hashlib.sha256(encoded).hexdigest()
+
+    @property
+    def identity(self) -> str:
+        return self._identity
+
+    def encode(self, texts: list[str]) -> list[list[float]]:
+        if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
+            raise TypeError("expected a list of strings")
+        if not texts:
+            return []
+        for text in texts:
+            if len(text) > MAX_TEXT_CHARS:
+                raise SemanticError(
+                    f"text exceeds the {MAX_TEXT_CHARS}-character limit; split it before encoding"
+                )
+            if "\x00" in text or _SURROGATES.search(text):
+                raise SemanticError("could not encode the supplied text as Unicode")
+        payload = json.dumps(
+            {"model": self._model, "input": texts},
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        conn = http.client.HTTPConnection(
+            self._host, self._port, timeout=self._timeout
+        )
+        try:
+            conn.request(
+                "POST",
+                self._path,
+                body=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+            )
+            response = conn.getresponse()
+            raw = response.read((64 << 20) + 1)
+            if response.status != 200 or len(raw) > (64 << 20):
+                raise SemanticError("local embedding endpoint request failed")
+        except SemanticError:
+            raise
+        except (OSError, http.client.HTTPException):
+            raise SemanticError("local embedding endpoint unavailable") from None
+        finally:
+            conn.close()
+        try:
+            doc = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            raise SemanticError("invalid embedding endpoint response") from None
+        if not isinstance(doc, dict):
+            raise SemanticError("invalid embedding endpoint response")
+        data = doc.get("data")
+        if not isinstance(data, list) or len(data) != len(texts):
+            raise SemanticError("unexpected embedding response length")
+        ordered: list[list[float] | None] = [None] * len(texts)
+        for item in data:
+            if not isinstance(item, dict):
+                raise SemanticError("invalid embedding response item")
+            idx = item.get("index")
+            vec = item.get("embedding")
+            if (
+                type(idx) is not int
+                or not 0 <= idx < len(texts)
+                or ordered[idx] is not None
+            ):
+                raise SemanticError("invalid embedding response index")
+            if not isinstance(vec, list) or not vec:
+                raise SemanticError("invalid embedding vector")
+            if any(
+                type(x) is bool or not isinstance(x, Real) or not math.isfinite(x)
+                for x in vec
+            ):
+                raise SemanticError("invalid embedding coordinates")
+            ordered[idx] = [float(x) for x in vec]
+        return [vec for vec in ordered if vec is not None]

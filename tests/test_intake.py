@@ -333,8 +333,10 @@ class IntakeTests(unittest.TestCase):
         self.put("garbled.txt", b"abc\x00surprise")
         docs = {d["title"]: d for d in self.docs()}
         self.assertEqual(self.bodies(docs["readme.md"]), ["Snow on linen."])
-        self.assertIn("00027", self.bodies(docs["ledger.csv"]))
-        self.assertIn("two, words\nand another line", self.bodies(docs["ledger.csv"]))
+        self.assertEqual(
+            self.bodies(docs["ledger.csv"]),
+            ["code\tnote", "00027\ttwo, words\nand another line"],
+        )
         self.assertEqual(
             (docs["garbled.txt"]["status"], docs["garbled.txt"]["passages"]),
             ("failed", []),
@@ -426,8 +428,8 @@ class IntakeTests(unittest.TestCase):
         )
         (doc,) = self.docs()
         self.assertEqual(doc["status"], "partial")
-        self.assertEqual(self.bodies(doc), ["Amber hull", "0005", "5"])
-        self.assertIn("Colours!B4", doc["passages"][0]["locator"])
+        self.assertEqual(self.bodies(doc), ["Amber hull\t0005\t5"])
+        self.assertIn("Colours row 4", doc["passages"][0]["locator"])
 
     def test_oversize_and_unsafe_office_files_do_not_emit_errors_or_fragments(self):
         self.put("bad.docx", b"fictional broken ZIP payload")
@@ -503,7 +505,7 @@ class IntakeTests(unittest.TestCase):
     def test_bounded_archive_and_csv_expansion_never_returns_prefixes(self):
         from discovery_weave import _extract as ex
 
-        self.put("ledger.csv", "1,2,3,4\n")
+        self.put("ledger.csv", "1,2,3,4\n5,6,7,8\n9,10,11,12\n")
         self.put(
             "many.docx",
             package(
@@ -609,6 +611,145 @@ class IntakeTests(unittest.TestCase):
         )
         self.assertIn(result.stdout.strip(), ("failed 0", "unsupported 0"))
         self.assertEqual(result.stderr, "")
+
+    def test_overlay_cross_device_same_mount_admitted_and_different_mount_blocked(self):
+        self.put("note.txt", "Admitted on same mount.")
+        fd = intake._root_fd(self.root)
+        try:
+            tree = intake._Frozen(fd)
+            self.assertIn(("note.txt",), tree.files)
+            if tree.mnt_id is not None:
+                self.assertTrue(intake._same_mount(fd, "note.txt", tree.mnt_id))
+                self.assertFalse(intake._same_mount(fd, "note.txt", tree.mnt_id + 1))
+            # Force cross-device check: same mount ID admits; different mount ID blocks.
+            tree.device = -1
+            tree.files.clear()
+            tree.dirs = {(): intake._fingerprint(os.fstat(fd))}
+            tree.visited_dirs = {tree.dirs[()][:2]}
+            tree.blocked.clear()
+            tree.entries = 0
+            with mock.patch.object(intake, "_same_mount", return_value=True):
+                tree.walk(fd, ())
+            self.assertIn(("note.txt",), tree.files)
+            self.assertNotIn(("note.txt",), tree.blocked)
+
+            tree.files.clear()
+            tree.dirs = {(): intake._fingerprint(os.fstat(fd))}
+            tree.visited_dirs = {tree.dirs[()][:2]}
+            tree.blocked.clear()
+            tree.entries = 0
+            with mock.patch.object(intake, "_same_mount", return_value=False):
+                tree.walk(fd, ())
+            self.assertNotIn(("note.txt",), tree.files)
+            self.assertIn(("note.txt",), tree.blocked)
+        finally:
+            os.close(fd)
+
+    def test_cdr_csv_and_xlsx_row_level_keeps_columns_together_and_leading_zeroes(self):
+        self.put(
+            "calls.csv",
+            as_csv(
+                [
+                    ["call_id", "direction", "number", "duration"],
+                    ["00041", "Incoming", "555-0192", "00:04:12"],
+                    ["00042", "Outgoing", "555-0144", "00:01:05"],
+                ]
+            ),
+        )
+        wb = f'<workbook xmlns="{S}" xmlns:r="{R}"><sheets><sheet name="Calls" sheetId="1" r:id="r1"/></sheets></workbook>'
+        rel = f'<Relationships xmlns="{PR}"><Relationship Id="r1" Type="{R}/worksheet" Target="/xl/worksheets/sheet1.xml"/></Relationships>'
+        sh = (
+            f'<worksheet xmlns="{S}"><sheetData>'
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>call_id</t></is></c><c r="B1" t="inlineStr"><is><t>direction</t></is></c></row>'
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>00041</t></is></c><c r="B2" t="inlineStr"><is><t>Incoming</t></is></c><c r="C2" t="inlineStr"><is><t>555-0192</t></is></c></row>'
+            "</sheetData></worksheet>"
+        )
+        self.put(
+            "calls.xlsx",
+            package(
+                {
+                    "xl/workbook.xml": wb,
+                    "xl/_rels/workbook.xml.rels": rel,
+                    "xl/worksheets/sheet1.xml": sh,
+                }
+            ),
+        )
+        docs = {d["title"]: d for d in self.docs()}
+        csv_bodies = self.bodies(docs["calls.csv"])
+        self.assertEqual(len(csv_bodies), 3)
+        self.assertEqual(csv_bodies[1], "00041\tIncoming\t555-0192\t00:04:12")
+        self.assertEqual(docs["calls.csv"]["passages"][1]["locator"], "row 2")
+        xlsx_bodies = self.bodies(docs["calls.xlsx"])
+        self.assertEqual(xlsx_bodies, ["call_id\tdirection", "00041\tIncoming\t555-0192"])
+        self.assertEqual(
+            docs["calls.xlsx"]["passages"][1]["locator"],
+            "sheet Calls row 2 (A2, B2, C2)",
+        )
+
+    def test_srt_and_vtt_timecoded_transcripts(self):
+        self.put(
+            "interview.srt",
+            "1\n00:00:01,200 --> 00:00:04,500\n<i>Detective</i>: State your name.\n\n"
+            "2\n00:00:05,000 --> 00:00:08,100\nWitness: Robin Alvarez.\n",
+        )
+        # Multiple VTT cues crossing TRANSCRIPT_SEGMENT_CHARS so we test grouping too.
+        filler = "Please confirm the gate log entry for lantern shift. " * 22
+        self.put(
+            "bodycam.vtt",
+            "WEBVTT\n\nNOTE ignore this editorial note\n\n"
+            "01:02.000 --> 01:05.500\n<v Officer Vance>Please step out.</v>\n\n"
+            f"01:06.000 --> 01:25.000\n<01:06.500>{filler}\n\n"
+            "01:26.000 --> 01:30.000\n<v Officer Vance>Keep hands visible.</v>\n",
+        )
+        self.put("broken.vtt", "NOT A WEBVTT HEADER\n\n00:01.000 --> 00:02.000\nNope.\n")
+        self.put("broken.srt", "Just plain prose without any cues.\n")
+        docs = {d["title"]: d for d in self.docs()}
+        srt = docs["interview.srt"]
+        self.assertEqual(srt["status"], "text")
+        self.assertEqual(srt["metadata"]["cue_count"], 2)
+        self.assertEqual(srt["passages"][0]["locator"], "transcript 00:00:01.200-00:00:08.100")
+        self.assertNotIn("<i>", srt["passages"][0]["text"])
+        self.assertIn("Detective: State your name.", srt["passages"][0]["text"])
+
+        vtt = docs["bodycam.vtt"]
+        self.assertEqual(vtt["status"], "text")
+        self.assertEqual(vtt["metadata"]["cue_count"], 3)
+        self.assertGreaterEqual(len(vtt["passages"]), 2)
+        self.assertEqual(vtt["passages"][0]["locator"], "transcript 00:01:02.000-00:01:25.000")
+        self.assertIn("Officer Vance: Please step out.", vtt["passages"][0]["text"])
+        self.assertNotIn("ignore this editorial note", "\n".join(self.bodies(vtt)))
+        self.assertNotIn("<01:06.500>", "\n".join(self.bodies(vtt)))
+        self.assertEqual(docs["broken.vtt"]["status"], "failed")
+        self.assertEqual(docs["broken.srt"]["status"], "failed")
+
+    def test_boundary_aware_chunking_splits_cleanly_and_reconstructs_exact_text(self):
+        from discovery_weave import _extract as ex
+
+        sentence = "The dispatch log confirms the delivery arrived safely at the north pier. "
+        para = (sentence * 12).strip() + "\n\n"
+        text = para * 6 + "Final verified statement."
+        self.put("statement.txt", text)
+        (doc,) = self.docs()
+        bodies = self.bodies(doc)
+        self.assertGreater(len(bodies), 2)
+        self.assertEqual("".join(bodies), text)
+        for p in doc["passages"][:-1]:
+            self.assertLessEqual(len(p["text"]), ex.CHUNK)
+            self.assertTrue(
+                p["text"].endswith(("\n", " ", "\t")),
+                f"Chunk ended mid-word: {p['text'][-30:]!r}",
+            )
+
+    def test_intake_limits_large_profile_and_invalid_profile(self):
+        self.put("one.txt", "First note.")
+        self.put("two.txt", "Second note.")
+        with mock.patch.object(intake, "MAX_ENTRIES", 1):
+            with self.assertRaises(IntakeError):
+                list(iter_documents(self.root, "Std", profile="standard"))
+            docs = list(iter_documents(self.root, "Big", profile="large"))
+            self.assertEqual(len(docs), 2)
+        with self.assertRaises(IntakeError):
+            list(iter_documents(self.root, "Bad", profile="unknown"))
 
 
 if __name__ == "__main__":

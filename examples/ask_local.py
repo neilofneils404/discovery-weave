@@ -122,22 +122,44 @@ def investigate(store, question, call, encoder=None):
                 or not isinstance(call_id, str)
             ):
                 raise ValueError("unexpected_tool_call")
-            if name in ("weave_search", "weave_bates", "weave_literal"):
-                args["limit"] = min(args.get("limit", 6), 6)
+            if name in (
+                "weave_search",
+                "weave_bates",
+                "weave_literal",
+                "weave_document",
+                "weave_documents",
+            ):
+                args["limit"] = min(args.get("limit", 6), 10)
             result = dispatch(store, name.removeprefix("weave_"), args, encoder)
             items = []
             catalogue = (
                 result["results"]
-                if name == "weave_bates" and isinstance(result, dict)
+                if name in ("weave_bates", "weave_documents")
+                and isinstance(result, dict)
                 else []
             )
-            hits = (
-                result.get("results", [])
-                if isinstance(result, dict) and name != "weave_read"
-                else [result]
-                if result
-                else []
-            )
+            if name == "weave_document" and isinstance(result, dict):
+                doc_id = result.get("document_id")
+                hits = [
+                    {**p, "document_id": doc_id}
+                    for p in result.get("passages", [])
+                    if isinstance(p, dict)
+                ]
+            elif name == "weave_read" and isinstance(result, dict):
+                doc_id = result.get("document_id")
+                hits = [
+                    *[{**p, "document_id": doc_id} for p in result.get("before", [])],
+                    result,
+                    *[{**p, "document_id": doc_id} for p in result.get("after", [])],
+                ]
+            elif name == "weave_documents":
+                hits = []
+            else:
+                hits = (
+                    result.get("results", [])
+                    if isinstance(result, dict)
+                    else []
+                )
             for hit in hits:
                 if not isinstance(hit, dict):
                     continue
@@ -166,7 +188,7 @@ def investigate(store, question, call, encoder=None):
                 {
                     k: v
                     for k, v in (result or {}).items()
-                    if k not in ("results", "text", "metadata")
+                    if k not in ("results", "passages", "text", "metadata")
                     and isinstance(v, (bool, int, float, str, type(None)))
                     and len(str(v)) < 300
                 }
@@ -174,7 +196,13 @@ def investigate(store, question, call, encoder=None):
                 else {}
             )
             if isinstance(result, dict):
-                for key in ("cautions", "vector_coverage", "by_status"):
+                for key in (
+                    "cautions",
+                    "vector_coverage",
+                    "by_status",
+                    "by_production",
+                    "coverage_gaps",
+                ):
                     if key in result:
                         other[key] = result[key]
             messages.append(

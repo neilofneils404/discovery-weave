@@ -39,12 +39,159 @@ def case_db(case: Path) -> Path:
     return db
 
 
-def model(directory):
+def model(directory, *, threads: int | None = None):
     if directory is None:
         return None
     from .semantic import LocalEncoder
 
-    return LocalEncoder(directory)
+    return LocalEncoder(directory, threads=threads)
+
+
+def _make_encoder(args):
+    model_dir = getattr(args, "model_dir", None)
+    threads = getattr(args, "threads", None)
+    embed_url = getattr(args, "embed_url", None)
+    embed_model = getattr(args, "embed_model", None)
+    allow_private = bool(getattr(args, "allow_private_embed_host", False))
+    if model_dir is not None and (embed_url is not None or embed_model is not None):
+        raise Usage("choose_either_model_dir_or_embed_url")
+    if embed_url is not None or embed_model is not None:
+        if not embed_url or not embed_model:
+            raise Usage("embed_url_and_embed_model_must_both_be_provided")
+        from .semantic import OpenAICompatibleEncoder
+
+        return OpenAICompatibleEncoder(
+            embed_url, embed_model, allow_private_host=allow_private
+        )
+    if model_dir is not None:
+        return model(model_dir, threads=threads)
+    return None
+
+
+def _add_encoder_flags(parser):
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        help="verified local CPU encoder directory; never downloads on a query",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        help="CPU threads for --model-dir (1..64)",
+    )
+    parser.add_argument(
+        "--embed-url",
+        help="local OpenAI-compatible /v1 or /v1/embeddings endpoint (Ollama, vLLM, etc.)",
+    )
+    parser.add_argument(
+        "--embed-model",
+        help="embedding model name for --embed-url",
+    )
+    parser.add_argument(
+        "--allow-private-embed-host",
+        action="store_true",
+        help="allow private IP or single-label container hostnames for --embed-url",
+    )
+
+
+def _create_token(case_dir: Path) -> None:
+    target = case_dir / "tool-token"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(secrets.token_urlsafe(32) + "\n")
+
+
+def _ensure_token(case_dir: Path) -> bool:
+    target = case_dir / "tool-token"
+    if os.path.lexists(target):
+        info = target.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise Usage("case_token_must_be_private_regular_file")
+        return False
+    _create_token(case_dir)
+    return True
+
+
+def _validate_case_and_root(case: Path, root: Path, model_dir: Path | None):
+    case = case.absolute()
+    root = root.absolute()
+    if (
+        root.resolve(strict=True) != root
+        or root == case
+        or root in case.parents
+        or case in root.parents
+    ):
+        raise Usage("delivery_and_case_must_be_separate_real_directories")
+    if model_dir is not None:
+        weights = model_dir.resolve(strict=True)
+        if root == weights or root in weights.parents or weights in root.parents:
+            raise Usage("delivery_and_model_must_be_separate")
+
+
+def _format_report(status: dict, gaps: list[dict] | None = None) -> str:
+    vc = status["vector_coverage"]
+    eligible = vc["eligible_passages"]
+    embedded = vc["embedded_passages"]
+    pct = f"{(100.0 * embedded / eligible):.1f}%" if eligible else "0.0%"
+    lines = [
+        "Discovery Weave Case Report",
+        f"Productions: {status['productions']} | Documents: {status['documents']} | Passages: {status['passages']}",
+        f"Vectors: {embedded}/{eligible} eligible ({pct})"
+        + (
+            f" [{vc['encoder_identity']}]"
+            if vc.get("encoder_identity")
+            else " [not embedded]"
+        ),
+        "Statuses: "
+        + (
+            ", ".join(f"{k}={v}" for k, v in status["by_status"].items())
+            if status["by_status"]
+            else "none"
+        ),
+    ]
+    by_prod = status.get("by_production", {})
+    if by_prod:
+        lines.append("By production:")
+        for prod, info in by_prod.items():
+            st_summary = ", ".join(
+                f"{k}={v}" for k, v in info["by_status"].items()
+            )
+            lines.append(
+                f"  - {prod}: docs={info['documents']}, passages={info['passages']}, "
+                f"vectors={info['embedded_passages']} ({st_summary})"
+            )
+    cov_gaps = status.get("coverage_gaps", {})
+    unextracted_pdfs = cov_gaps.get("pdfs_with_unextracted_pages", 0)
+    unsupported = cov_gaps.get("unsupported_by_format", {})
+    if unextracted_pdfs or unsupported:
+        lines.append("Coverage gaps (not fully searchable):")
+        if unextracted_pdfs:
+            lines.append(
+                f"  - PDFs with blank/image-only pages (no OCR): {unextracted_pdfs}"
+            )
+        if unsupported:
+            lines.append(
+                "  - Unsupported formats: "
+                + ", ".join(f".{fmt}={cnt}" for fmt, cnt in unsupported.items())
+            )
+    if gaps is not None:
+        lines.append(f"Incomplete/unsupported documents (showing up to {len(gaps)}):")
+        if not gaps:
+            lines.append("  (none)")
+        for g in gaps:
+            bates = (
+                f" [{g['bates_start']}..{g['bates_end']}]"
+                if g.get("bates_start")
+                else ""
+            )
+            lines.append(
+                f"  - [{g['production']}] {g['status']}: {g['title']}{bates} ({g['document_id']})"
+            )
+    return "\n".join(lines)
 
 
 def parse(argv):
@@ -56,17 +203,32 @@ def parse(argv):
     sub = p.add_subparsers(dest="command", required=True)
     d = sub.add_parser("demo", help="create new, entirely fictional delivery folders")
     d.add_argument("directory", type=Path)
+
+    m = sub.add_parser("model", help="install or verify the pinned local CPU encoder")
+    msub = m.add_subparsers(dest="model_action", required=True)
+    for action, desc in [
+        ("install", "download and verify the pinned MiniLM CPU encoder"),
+        ("verify", "verify an existing local MiniLM directory offline"),
+    ]:
+        ma = msub.add_parser(action, help=desc)
+        ma.add_argument("directory", type=Path)
+
     for name, desc in [
         ("init", "create a new private case directory"),
         ("add", "ingest one approved folder; additive by default"),
+        ("ingest", "one-command init/add, optional embedding, and token setup"),
         ("embed", "fill missing vectors using a local encoder"),
         ("search", "rank passages"),
         ("literal", "scan the indexed passages for a phrase"),
         ("bates", "look up a Bates identifier"),
         ("read", "reopen a current passage"),
+        ("document", "read sequential passages of one document"),
+        ("documents", "list catalogued documents with filters"),
         ("status", "report index coverage"),
+        ("report", "print a human-readable coverage and gap report"),
         ("keygen", "create a private token for this case"),
-        ("serve", "serve read-only tools on IPv4 loopback"),
+        ("serve", "serve read-only HTTP + MCP tools"),
+        ("mcp", "run a read-only MCP stdio server for local clients"),
     ]:
         c = sub.add_parser(name, help=desc)
         c.add_argument(
@@ -75,7 +237,7 @@ def parse(argv):
             required=True,
             help="private directory outside your checkout and deliveries",
         )
-        if name == "add":
+        if name in ("add", "ingest"):
             c.add_argument("--root", type=Path, required=True)
             c.add_argument("--production", required=True)
             c.add_argument(
@@ -83,26 +245,93 @@ def parse(argv):
                 choices=["path", "inline"],
                 help="one explicit meaning for ambiguous DAT text columns",
             )
-        if name in {"add", "embed", "search", "serve"}:
             c.add_argument(
-                "--model-dir",
-                type=Path,
-                required=name == "embed",
-                help="verified local encoder directory; never downloads on a query",
+                "--profile",
+                choices=["standard", "large"],
+                default="standard",
+                help="intake limit profile (default: standard)",
+            )
+        if name == "ingest":
+            c.add_argument(
+                "--checkpoint",
+                type=int,
+                default=16,
+                help="commit vectors every N batches when embedding (default: 16; 0 for atomic)",
+            )
+            c.add_argument(
+                "--no-keygen",
+                action="store_true",
+                help="skip automatic private tool-token creation",
+            )
+        if name in {"add", "ingest", "embed", "search", "serve", "mcp"}:
+            _add_encoder_flags(c)
+        if name == "embed":
+            c.add_argument(
+                "--checkpoint",
+                type=int,
+                default=16,
+                help="commit vectors every N batches (default: 16; 0 for single transaction)",
             )
         if name in {"search", "literal", "bates"}:
             c.add_argument("value", help="query, exact phrase, or Bates value")
             c.add_argument("--production")
             c.add_argument("--limit", type=int, default=10)
+        if name in {"search", "literal"}:
+            c.add_argument("--custodian")
+            c.add_argument("--document-id")
         if name == "search":
             c.add_argument("--mode", choices=("keyword", "semantic", "hybrid"))
+        if name == "literal":
+            c.add_argument(
+                "--ignore-case",
+                action="store_true",
+                help="perform Unicode case-insensitive substring matching",
+            )
+            c.add_argument("--offset", type=int, default=0)
         if name == "read":
             c.add_argument("passage_id")
+            c.add_argument("--before", type=int, default=0)
+            c.add_argument("--after", type=int, default=0)
+        if name == "document":
+            c.add_argument("document_id")
+            c.add_argument("--start", type=int, default=0)
+            c.add_argument("--limit", type=int, default=10)
+        if name == "documents":
+            c.add_argument("--production")
+            c.add_argument("--status")
+            c.add_argument("--custodian")
+            c.add_argument("--title", dest="title_contains")
+            c.add_argument("--offset", type=int, default=0)
+            c.add_argument("--limit", type=int, default=20)
+        if name == "report":
+            c.add_argument("--json", action="store_true")
+            c.add_argument("--list-gaps", action="store_true")
         if name == "serve":
             c.add_argument(
-                "--port", type=int, default=8765, help="loopback port, default 8765"
+                "--port", type=int, default=8765, help="server port, default 8765"
+            )
+            c.add_argument(
+                "--host",
+                default="127.0.0.1",
+                help="bind address (default 127.0.0.1; non-loopback requires --allow-host)",
+            )
+            c.add_argument(
+                "--allow-host",
+                action="append",
+                dest="allow_hosts",
+                help="explicitly permitted HTTP Host header value (repeatable)",
             )
     return p.parse_args(argv)
+
+
+def _progress_printer():
+    if not sys.stderr.isatty():
+        return None
+
+    def show(done: int, total: int) -> None:
+        print(f"Embedded {done}/{total} passages", file=sys.stderr, flush=True)
+
+    return show
 
 
 def run(args):
@@ -113,6 +342,12 @@ def run(args):
         from .demo import generate
 
         return generate(args.directory)
+    if cmd == "model":
+        from . import _model_fetch
+
+        if args.model_action == "install":
+            _model_fetch.install(args.directory)
+        return _model_fetch.verify(args.directory)
     if cmd == "init":
         case = args.case.absolute()
         if case.parent.resolve(strict=True) != case.parent or case.name in (
@@ -124,72 +359,195 @@ def run(args):
         case.mkdir(mode=0o700, exist_ok=False)
         with CaseIndex(case / "case.sqlite3") as store:
             return store.status()
+    if cmd == "ingest":
+        from .intake import iter_documents
+
+        if args.checkpoint < 0:
+            raise Usage("checkpoint_must_be_nonnegative")
+        case = args.case.absolute()
+        if case.parent.resolve(strict=True) != case.parent or case.name in (
+            "",
+            ".",
+            "..",
+        ):
+            raise Usage("choose_a_new_case_directory_under_a_real_parent")
+        _validate_case_and_root(case, args.root, args.model_dir)
+        enc = _make_encoder(args)
+        if os.path.lexists(case):
+            db = case_db(case)
+        else:
+            case.mkdir(mode=0o700, exist_ok=False)
+            db = case / "case.sqlite3"
+        with CaseIndex(db, readonly=False) as store:
+            ingest_counts = store.ingest(
+                args.production,
+                iter_documents(
+                    args.root.absolute(),
+                    args.production,
+                    text_mode=args.text_mode,
+                    profile=args.profile,
+                ),
+            )
+            embed_summary = None
+            if enc is not None:
+                embed_summary = store.build_vectors(
+                    enc,
+                    checkpoint_batches=args.checkpoint,
+                    on_progress=_progress_printer(),
+                )
+            token_created = False if args.no_keygen else _ensure_token(db.parent)
+            status = store.status()
+        out = {
+            "production": args.production,
+            "profile": args.profile,
+            "ingest": ingest_counts,
+            "token_created": token_created,
+            "token_ready": os.path.lexists(db.parent / "tool-token"),
+            "status": status,
+        }
+        if embed_summary is not None:
+            out["embed"] = embed_summary
+        return out
+
     db = case_db(args.case)
     if cmd == "keygen":
-        target = db.parent / "tool-token"
-        fd = os.open(
-            target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-        )
-        with os.fdopen(fd, "w", encoding="ascii") as f:
-            f.write(secrets.token_urlsafe(32) + "\n")
+        _create_token(db.parent)
         return {"created": "tool-token", "token_printed": False}
     if cmd == "serve":
         from .http import serve
 
         if not 1 <= args.port <= 65535:
             raise Usage("invalid_port")
-        serve(db, db.parent / "tool-token", args.port, model(args.model_dir))
+        serve(
+            db,
+            db.parent / "tool-token",
+            args.port,
+            _make_encoder(args),
+            host=args.host,
+            allowed_hosts=args.allow_hosts,
+        )
+        return None
+    if cmd == "mcp":
+        from .mcp import serve_stdio
+
+        serve_stdio(db, _make_encoder(args))
         return None
     with CaseIndex(db, readonly=cmd not in ("add", "embed")) as store:
         if cmd == "add":
             from .intake import iter_documents
 
             root = args.root.absolute()
-            case = db.parent
-            if (
-                root.resolve(strict=True) != root
-                or root == case
-                or root in case.parents
-                or case in root.parents
-            ):
-                raise Usage("delivery_and_case_must_be_separate_real_directories")
-            if args.model_dir:
-                weights = args.model_dir.resolve(strict=True)
-                if (
-                    root == weights
-                    or root in weights.parents
-                    or weights in root.parents
-                ):
-                    raise Usage("delivery_and_model_must_be_separate")
+            _validate_case_and_root(db.parent, root, args.model_dir)
             return store.ingest(
                 args.production,
-                iter_documents(root, args.production, text_mode=args.text_mode),
-                encoder=model(args.model_dir),
+                iter_documents(
+                    root,
+                    args.production,
+                    text_mode=args.text_mode,
+                    profile=args.profile,
+                ),
+                encoder=_make_encoder(args),
             )
         if cmd == "embed":
-            return store.build_vectors(model(args.model_dir))
+            if args.checkpoint < 0:
+                raise Usage("checkpoint_must_be_nonnegative")
+            enc = _make_encoder(args)
+            if enc is None:
+                raise Usage("embed_requires_model_dir_or_embed_url")
+            return store.build_vectors(
+                enc,
+                checkpoint_batches=args.checkpoint,
+                on_progress=_progress_printer(),
+            )
         if cmd == "status":
             return store.status()
+        if cmd == "report":
+            status = store.status()
+            gaps = None
+            if args.list_gaps:
+                gaps = []
+                for gap_status in (
+                    "partial",
+                    "metadata_only",
+                    "unsupported",
+                    "held",
+                    "failed",
+                ):
+                    if len(gaps) >= 50:
+                        break
+                    batch = store.documents(
+                        status=gap_status, limit=50 - len(gaps)
+                    )["results"]
+                    for row in batch:
+                        gaps.append(
+                            {
+                                "document_id": row["document_id"],
+                                "production": row["production"],
+                                "status": row["status"],
+                                "title": row["title"],
+                                "bates_start": row["bates_start"],
+                                "bates_end": row["bates_end"],
+                            }
+                        )
+            if args.json:
+                out = {"status": status}
+                if gaps is not None:
+                    out["gaps"] = gaps
+                return out
+            print(_format_report(status, gaps))
+            return None
         if cmd == "read":
-            result = store.read(args.passage_id)
+            result = store.read(
+                args.passage_id, before=args.before, after=args.after
+            )
             if result is None:
                 raise Usage("passage_not_found")
             return result
+        if cmd == "document":
+            if not 1 <= args.limit <= 100:
+                raise Usage("limit_must_be_between_1_and_100")
+            result = store.document(
+                args.document_id, start=args.start, limit=args.limit
+            )
+            if result is None:
+                raise Usage("document_not_found")
+            return result
+        if cmd == "documents":
+            if not 1 <= args.limit <= 100:
+                raise Usage("limit_must_be_between_1_and_100")
+            return store.documents(
+                production=args.production,
+                status=args.status,
+                custodian=args.custodian,
+                title_contains=args.title_contains,
+                limit=args.limit,
+                offset=args.offset,
+            )
         if not 1 <= args.limit <= 100:
             raise Usage("limit_must_be_between_1_and_100")
         shared = {"limit": args.limit, "production": args.production}
         if cmd == "literal":
-            return store.literal(args.value, **shared)
+            return store.literal(
+                args.value,
+                offset=args.offset,
+                case_sensitive=not args.ignore_case,
+                document_id=args.document_id,
+                custodian=args.custodian,
+                **shared,
+            )
         if cmd == "bates":
             return store.bates(args.value, **shared)
         if cmd == "search":
-            mode = args.mode or ("hybrid" if args.model_dir else "keyword")
-            if mode != "keyword" and args.model_dir is None:
-                raise Usage("semantic_search_requires_model_dir")
+            enc = _make_encoder(args)
+            mode = args.mode or ("hybrid" if enc is not None else "keyword")
+            if mode != "keyword" and enc is None:
+                raise Usage("semantic_search_requires_model_dir_or_embed_url")
             return store.search(
                 args.value,
                 mode=mode,
-                encoder=model(args.model_dir) if mode != "keyword" else None,
+                encoder=enc if mode != "keyword" else None,
+                document_id=args.document_id,
+                custodian=args.custodian,
                 **shared,
             )
     raise Usage("unknown_command")
@@ -197,6 +555,7 @@ def run(args):
 
 def main(argv=None):
     from .intake import IntakeError
+    from .semantic import SemanticError
 
     args = parse(argv)
     old = os.umask(0o077)
@@ -211,8 +570,8 @@ def main(argv=None):
         return 1
     except Usage as exc:
         code = str(exc)
-    except IntakeError as exc:
-        # The intake module emits fixed, content-free diagnostics, never source values.
+    except (IntakeError, SemanticError) as exc:
+        # Both modules emit fixed, content-free diagnostics, never source values.
         code = str(exc)
     except FileExistsError:
         code = "target_already_exists"
