@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+MAX_FILE_SIZE = 512_000
+
 ROOT_FILES = {
     ".gitignore",
     "AGENTS.md",
@@ -23,9 +25,22 @@ RULES = {
     "examples": {".py"},
     "scripts": {".py"},
     "docs": {".md"},
+    "assets": {".svg", ".png", ".jpg"},
     "ci": {".md", ".yml", ".yaml"},
     ".github": {".md", ".yml", ".yaml"},
 }
+RASTER_MAGIC = {
+    ".png": b"\x89PNG\r\n\x1a\n",
+    ".jpg": b"\xff\xd8\xff",
+}
+UNSAFE_SVG_TOKENS = (
+    "<script",
+    "<foreignobject",
+    "javascript:",
+    "onload=",
+    "onerror=",
+    "onclick=",
+)
 
 
 def allowed(name):
@@ -41,6 +56,30 @@ def allowed(name):
     )
 
 
+def validate_tracked_file(name: str, data: bytes) -> bool:
+    if not allowed(name) or len(data) > MAX_FILE_SIZE:
+        return False
+    p = Path(name)
+    suffix = p.suffix
+    if p.parts[0] == "assets" and suffix in RASTER_MAGIC:
+        return data.startswith(RASTER_MAGIC[suffix])
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if "\x00" in text:
+        return False
+    if suffix == ".svg":
+        lowered = text.lstrip().lower()
+        if not (lowered.startswith("<svg") or lowered.startswith("<?xml")):
+            return False
+        if "<svg" not in lowered or "http://www.w3.org/2000/svg" not in lowered:
+            return False
+        if any(token in lowered for token in UNSAFE_SVG_TOKENS):
+            return False
+    return True
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     names = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).split(
@@ -54,24 +93,26 @@ def main():
             not allowed(name)
             or p.is_symlink()
             or not p.is_file()
-            or p.stat().st_size > 512_000
+            or p.stat().st_size > MAX_FILE_SIZE
         ):
             print(
-                "Refused non-source, unexpected, missing or oversized tracked file.",
+                "Refused unexpected, missing, or oversized tracked file.",
                 file=sys.stderr,
             )
             return 1
         try:
-            if "\x00" in p.read_text(encoding="utf-8"):
-                raise ValueError()
-        except (ValueError, OSError):
-            print("Refused non-text tracked file.", file=sys.stderr)
+            data = p.read_bytes()
+        except OSError:
+            print("Refused unreadable tracked file.", file=sys.stderr)
+            return 1
+        if not validate_tracked_file(name, data):
+            print("Refused invalid tracked file content.", file=sys.stderr)
             return 1
         count += 1
     if not count:
         print("No tracked files.", file=sys.stderr)
         return 1
-    print(f"{count} tracked files passed the source-only layout check.")
+    print(f"{count} tracked files passed the repository layout check.")
     return 0
 
 
