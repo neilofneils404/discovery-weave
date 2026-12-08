@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from discovery_weave.cli import case_db, model as load_encoder
+from discovery_weave.cli import _add_encoder_flags, _make_encoder, case_db
 from discovery_weave.http import dispatch, schema
 
 RULES = (
@@ -24,7 +24,7 @@ def local_chat(base, model, messages, tools):
     url = urlsplit(base)
     if (
         url.scheme != "http"
-        or url.hostname not in ("127.0.0.1", "::1")
+        or url.hostname not in ("127.0.0.1", "::1", "localhost")
         or url.username is not None
         or url.password is not None
         or url.query
@@ -223,22 +223,27 @@ def investigate(store, question, call, encoder=None):
     raise ValueError("stopped_without_final_answer")
 
 
-def main():
-    from discovery_weave.store import CaseIndex
-
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--case", required=True, type=Path)
     p.add_argument("--base", required=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--model-dir", type=Path)
-    a = p.parse_args()
+    _add_encoder_flags(p)
+    return p.parse_args(argv)
+
+
+def main():
+    from discovery_weave.store import CaseIndex
+
+    a = parse_args()
     try:
+        encoder = _make_encoder(a)
         with CaseIndex(case_db(a.case), readonly=True) as db:
             res = investigate(
                 db,
                 input("Question: "),
                 lambda history, tools: local_chat(a.base, a.model, history, tools),
-                load_encoder(a.model_dir),
+                encoder,
             )
         print(json.dumps(res, ensure_ascii=True, indent=2))
         return 0

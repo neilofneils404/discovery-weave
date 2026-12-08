@@ -238,12 +238,32 @@ class ChatLoopTests(unittest.TestCase):
         self.assertNotIn("Wednesday", result["answer"])
 
     def test_unknown_final_label_and_remote_url_are_refused(self):
+        from discovery_weave.cli import _make_encoder
+
         with self.assertRaises(ValueError):
             self.client.investigate(
                 Fiction(), "question", lambda *_: {"content": "No [S9]."}
             )
         with self.assertRaises(ValueError):
             self.client.local_chat("https://example.invalid/v1", "fiction", [], [])
+        with self.assertRaises(ValueError):
+            self.client.local_chat("http://example.invalid/v1", "fiction", [], [])
+        parsed = self.client.parse_args(
+            [
+                "--case",
+                "/tmp/fictional-case",
+                "--base",
+                "http://localhost:11434/v1",
+                "--model",
+                "fictional-chat",
+                "--embed-url",
+                "http://127.0.0.1:11434/v1",
+                "--embed-model",
+                "fictional-embed",
+            ]
+        )
+        enc = _make_encoder(parsed)
+        self.assertTrue(enc.identity.startswith("dw-oai-embed:"))
 
     def test_chat_loop_handles_documents_document_and_read_neighbors(self):
         from discovery_weave.store import CaseIndex
