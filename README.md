@@ -4,6 +4,8 @@
 
 Keep the local LLM and front end you already run (Ollama, vLLM, llama.cpp, Open WebUI, or any MCP/OpenAPI client). Discovery Weave indexes an approved folder of discovery locally into a private SQLite database (`case.sqlite3`) and gives your model strictly read-only tools to search by **meaning or exact wording**, look up Bates numbers, browse surrounding passages, inspect what failed to extract, and show you the exact passage behind every answer.
 
+> Ask questions a plain keyword box can't answer—*"What do the records say about this witness or company, what changed after the supplemental production, and which files still have unextracted pages?"*—and get an answer grounded in the exact production, document, Bates range, timestamp, or passage you can reopen and verify.
+
 **Linux · Python 3.11+ · MIT · zero cloud fallbacks.** Handles loose files, timecoded transcripts (`.srt`/`.vtt`), row-grouped spreadsheets (`CSV`/`TSV`/`XLSX`), native PDFs, HTML, EML, DOCX, and productions with DAT/OPT load files. Add new productions anytime without uploading the case or rebuilding earlier deliveries. Use `--profile large` for heavier productions (up to 128 MiB per file, 2,000 PDF pages, 4 GiB cumulative reads per delivery). See [format support and limits](docs/operator.md#format-and-size-limits-in-this-release) before importing.
 
 ## Quickstart: index discovery and wire up your local AI
