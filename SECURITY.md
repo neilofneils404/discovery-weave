@@ -1,0 +1,9 @@
+# Security and confidentiality
+
+Use fabricated material in issues, CI, examples, demonstrations and security reports. A sanitized real case is not a test fixture. If reporting a security problem, use GitHub's private vulnerability reporting button under **Security** when available. If unavailable, request a private maintainer contact without describing the finding publicly. Never include private case contents, model conversations, credentials, indexes or host logs.
+
+Intended scope: one authorized local operator and one private case at a time. Inputs are untrusted data, not agent instructions. Every physical file under the approved delivery root is in scope; DAT rows do not confer or limit permission. Keep excluded versions and internal work product out of the source directory entirely. Keep files frozen during intake. Use a read-only mount, a dedicated non-root account, private storage, ordinary backups and an offline constrained worker for sensitive or untrusted input. An in-process parser is not a malware sandbox. Never run the toolkit as root.
+
+The reference HTTP service is short-lived, read-only, IPv4 loopback-only, with a unique per-case bearer token. It is for a trusted local process and not public hosting, a browser API, an office identity provider or a multi-tenant authorization system. No network token can substitute for case-team ACLs and model-provider controls at your front end. A local model server can itself proxy, log or retain information: verify its settings. Source passages and vectors remain sensitive even if a query contains no names. Use appropriate disk encryption; SQLite isn't encrypted by the toolkit. Removing access never recalls previous output or exports.
+
+Do not add automatic cloud fallbacks, default telemetry, write tools exposed to models, arbitrary file-open/SQL commands or broad network listeners. Do not automatically execute untrusted CI code on machines with access to case data.

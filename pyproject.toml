@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "discovery-weave"
+version = "0.1.0"
+description = "Search loose discovery and DAT/OPT deliveries locally, with reopenable citations and tools for your own model."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Discovery Weave contributors"}]
+classifiers = ["Operating System :: POSIX :: Linux", "Programming Language :: Python :: 3", "Topic :: Text Processing :: Indexing"]
+dependencies = []
+
+[project.optional-dependencies]
+pdf = ["pypdf==7.3.1"]
+semantic = ["onnxruntime==1.31.0", "tokenizers==0.23.3", "numpy==2.5.4; python_version >= '3.12'", "numpy>=1.26,<2.5; python_version < '3.12'"]
+
+[project.scripts]
+discovery-weave = "discovery_weave.cli:main"
+
+[project.urls]
+Repository = "https://github.com/neilofneils404/discovery-weave"
+Issues = "https://github.com/neilofneils404/discovery-weave/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/discovery_weave"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/scripts", "/docs", "/ci", "/examples", "/README.md", "/Makefile", "/AGENTS.md", "/CONTRIBUTING.md", "/SECURITY.md", "/LICENSE"]
+
+[tool.pyright]
+extraPaths = ["src"]

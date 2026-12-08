@@ -1,0 +1,23 @@
+name: Real CPU encoder on invented text
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  semantic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install pinned dependencies and explicitly acquire public encoder
+        run: |
+          python -m pip install '.[pdf,semantic]'
+          python scripts/fetch_model.py "$RUNNER_TEMP/weave-model"
+      - name: Search two entirely invented deliveries
+        run: |
+          DISCOVERY_WEAVE_MODEL_DIR="$RUNNER_TEMP/weave-model" python -m unittest discover -s tests -p 'test_semantic.py' -v
+          python scripts/smoke.py --model-dir "$RUNNER_TEMP/weave-model"
