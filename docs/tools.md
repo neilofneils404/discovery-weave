@@ -5,9 +5,15 @@ You can use Discovery Weave without chat. A trusted single-user Python applicati
 ## Local HTTP (OpenAPI) + MCP
 
 ```sh
-discovery-weave keygen --case "$CASE"           # exclusive; writes tool-token, never prints it
+# Option A: serve keyword/literal/Bates/document tools
 discovery-weave serve --case "$CASE" --port 8765
+
+# Option B: also enable semantic/hybrid search (pick whichever encoder you embedded with)
+discovery-weave serve --case "$CASE" --port 8765 --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
+discovery-weave serve --case "$CASE" --port 8765 --model-dir "$MODEL_DIR"
 ```
+
+> **Token note:** If you initialized or updated the case with `discovery-weave ingest`, your private `"$CASE/tool-token"` already exists—do **not** rerun `keygen` (it is exclusive and refuses to overwrite an existing token). Only run `discovery-weave keygen --case "$CASE"` once if you created the case manually with `init` + `add` or passed `ingest --no-keygen`.
 
 By default, `serve` binds **only** to `127.0.0.1` using a threaded server with read-only per-thread SQLite connections. The static OpenAPI contract is at `GET /openapi.json` and the Streamable HTTP MCP endpoint is at `POST /mcp`. Requests (including schema discovery) require `Authorization: Bearer <case token>` and reject browser `Origin` headers.
 
@@ -21,14 +27,12 @@ All operations are strictly read-only and scoped to the single launched case (ra
 - `POST /v1/documents` (optional `production`, `status`, `custodian`, `title_contains`, `offset`, `limit`)
 - `POST /v1/status` (`{}` — includes `by_production` and `coverage_gaps` for unextracted PDFs and unsupported extensions)
 
-Use `serve --model-dir "$MODEL_DIR"` or `serve --embed-url http://127.0.0.1:11434/v1 --embed-model YOUR_MODEL` so local clients can request semantic or hybrid search.
-
 ### Stdio MCP server
 
 For local MCP-capable tools running on the same host (or via container exec), run:
 
 ```sh
-discovery-weave mcp --case "$CASE" [--model-dir "$MODEL_DIR"]
+discovery-weave mcp --case "$CASE" [--embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text | --model-dir "$MODEL_DIR"]
 ```
 
 It exposes the exact same read-only `weave_*` tools over newline-delimited JSON-RPC 2.0 on stdin/stdout.
@@ -49,7 +53,7 @@ discovery-weave serve --case "$CASE" --host 0.0.0.0 --allow-host discovery-weave
 
 A Bates or `documents` result is a catalogue match, not a page quotation. It gives a `first_passage_id` if the matched record has text, or null otherwise. Reopen that ID (or page through `document`) for the actual wording. A supplied document-wide text file does not prove page-level alignment. The example chat client withholds an uncited model response instead of showing it as a factual answer.
 
-`python examples/ask_local.py --case "$CASE" --base http://127.0.0.1:8000/v1 --model YOUR_MODEL_ID` prompts for a question and uses a locally running tool-capable chat-completions server (vLLM, Ollama, llama.cpp, etc.). It does not start or select a model for you. Add `--model-dir` (or adjust for an embedding server) for meaning-based retrieval. The example uses direct Python read tools and enforces a finite call budget. It returns source labels tied to current passages and refuses an invented label. Run the invented demo through your chosen model before using it for real work.
+`python examples/ask_local.py --case "$CASE" --base http://127.0.0.1:11434/v1 --model YOUR_MODEL_ID` prompts for a question and uses any locally running tool-capable chat-completions server (Ollama, vLLM, llama.cpp, etc.). It does not start or select a model for you. Pass `--embed-url` + `--embed-model` or `--model-dir` for meaning-based retrieval. The example uses direct Python read tools and enforces a finite call budget. It returns source labels tied to current passages and refuses an invented label. Run the invented demo through your chosen model before using it for real work.
 
 ## Open WebUI or another front end
 

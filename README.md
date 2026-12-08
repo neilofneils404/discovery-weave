@@ -1,44 +1,108 @@
 # Discovery Weave
 
-Turn a folder of discovery into a local, citable SQLite index that an attorney, a Python script, or a locally hosted language model (via Ollama, vLLM, Open WebUI, or any MCP/OpenAPI client) can search. Handle loose files, timecoded transcripts (`.srt`/`.vtt`), row-grouped spreadsheets, native PDFs, and productions with DAT document records, OPT page maps, and supplied text. Add new deliveries without uploading the case to a cloud service or rebuilding earlier productions.
+**Give your local AI the tools to search discovery, follow leads, and explain what it found with citations.**
 
-**Linux · Python 3.11+ · MIT · no model required for keyword or exact search.** The reference store is SQLite with FTS5 and optional on-disk vectors (with lazy NumPy acceleration when installed). It needs no separate database server. Search results identify the production, document, and exact passage you can reopen with surrounding context. For larger cases use `--profile large` (up to 128 MiB per file, 2,000 PDF pages, 4 GiB cumulative reads per delivery). See [format support and limits](docs/operator.md#format-and-size-limits-in-this-release) before importing. Do not assume every document, scanned image, or load-file dialect was extracted.
+Keep the local LLM and front end you already run (Ollama, vLLM, llama.cpp, Open WebUI, or any MCP/OpenAPI client). Discovery Weave indexes an approved folder of discovery locally into a private SQLite database (`case.sqlite3`) and gives your model strictly read-only tools to search by **meaning or exact wording**, look up Bates numbers, browse surrounding passages, inspect what failed to extract, and show you the exact passage behind every answer.
 
-## Try it with invented records
+**Linux · Python 3.11+ · MIT · zero cloud fallbacks.** Handles loose files, timecoded transcripts (`.srt`/`.vtt`), row-grouped spreadsheets (`CSV`/`TSV`/`XLSX`), native PDFs, HTML, EML, DOCX, and productions with DAT/OPT load files. Add new productions anytime without uploading the case or rebuilding earlier deliveries. Use `--profile large` for heavier productions (up to 128 MiB per file, 2,000 PDF pages, 4 GiB cumulative reads per delivery). See [format support and limits](docs/operator.md#format-and-size-limits-in-this-release) before importing.
+
+## Quickstart: index discovery and wire up your local AI
+
+### 1. Install and run the offline self-check
 
 ```sh
 git clone https://github.com/neilofneils404/discovery-weave.git
 cd discovery-weave
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install '.[pdf]'
+python -m pip install '.[pdf]'          # add ',semantic' if using the built-in CPU encoder
 python scripts/smoke.py
 ```
 
-Or go from an approved folder to a ready-to-serve case in one command:
+### 2. Index a fictional delivery (with semantic search ready)
+
+Generate the invented observatory demo, index both deliveries into one private case directory, and inspect coverage gaps. `ingest` creates the private case directory **and** generates the private `tool-token` automatically—no separate `init` or `keygen` needed.
+
+Pick **one** embedding path if you want meaning-based (`semantic` / `hybrid`) search alongside keyword, literal, and Bates tools:
+
+- **Option A — Use your existing Ollama / vLLM / llama.cpp embedding server** (zero extra Python dependencies):
+
+  ```sh
+  work=$(mktemp -d)
+  discovery-weave demo "$work/input"
+
+  discovery-weave ingest --case "$work/case" --production FIRST --root "$work/input/first" \
+    --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
+  discovery-weave ingest --case "$work/case" --production SUPPLEMENT --root "$work/input/supplement" \
+    --text-mode path --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
+  ```
+
+- **Option B — Use the built-in offline CPU encoder** (requires `pip install '.[pdf,semantic]'`):
+
+  ```sh
+  MODEL_DIR="$HOME/.local/share/discovery-weave/minilm-l6-v2-int8"
+  discovery-weave model install "$MODEL_DIR"
+
+  work=$(mktemp -d)
+  discovery-weave demo "$work/input"
+
+  discovery-weave ingest --case "$work/case" --production FIRST --root "$work/input/first" \
+    --model-dir "$MODEL_DIR"
+  discovery-weave ingest --case "$work/case" --production SUPPLEMENT --root "$work/input/supplement" \
+    --text-mode path --model-dir "$MODEL_DIR"
+  ```
+
+*(For keyword/exact/Bates search only, run the same `ingest` commands without `--embed-url` or `--model-dir`; you can backfill vectors anytime later with `discovery-weave embed`.)*
+
+Check what was indexed and what could not be extracted:
 
 ```sh
-work=$(mktemp -d)
-discovery-weave demo "$work/input"
-discovery-weave ingest --case "$work/case" --production FIRST --root "$work/input/first"
-discovery-weave add --case "$work/case" --production SUPPLEMENT --root "$work/input/supplement" --text-mode path
 discovery-weave report --case "$work/case" --list-gaps
-discovery-weave search --case "$work/case" 'shuttle'
-discovery-weave bates --case "$work/case" DEMO0001
-discovery-weave literal --case "$work/case" --ignore-case 'EAST ENTRANCE'
 ```
 
-Ask what changed: Tuesday at the north gate was the original plan; the supplement says Friday at the east entrance. Neither document establishes who received the correction. Reopen a result with context using `discovery-weave read --case "$work/case" PASSAGE_ID --before 1 --after 1`, or browse sequentially with `discovery-weave document --case "$work/case" DOCUMENT_ID`.
+### 3. Connect your local AI and inspect citations
+
+Your model receives strictly read-only tools (`weave_search`, `weave_literal`, `weave_bates`, `weave_read` with neighbor context, `weave_document`, `weave_documents`, `weave_status`) scoped to `$work/case`.
+
+- **Ask your local tool-capable model directly from the terminal** (works with Ollama, vLLM, llama.cpp, etc.):
+
+  ```sh
+  python examples/ask_local.py --case "$work/case" \
+    --base http://127.0.0.1:11434/v1 --model YOUR_MODEL_ID \
+    --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
+  # (or pass --model-dir "$MODEL_DIR" for Option B; omit both for keyword-only)
+  ```
+
+  Ask: *"When and where does the shuttle leave, and did anything change?"* The tool loop forces the model to cite returned source labels (`[S1]`, `[S2]`) and prints the exact reopened passages behind the answer (Tuesday at the north gate in `FIRST`, updated to Friday at the east entrance in `SUPPLEMENT`).
+
+- **Open WebUI / OpenAPI / Streamable HTTP MCP server** (uses the `tool-token` already created by `ingest`):
+
+  ```sh
+  discovery-weave serve --case "$work/case" --port 8765 \
+    --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
+  ```
+
+  Point Open WebUI (or any OpenAPI/MCP client) at `http://127.0.0.1:8765` (`/openapi.json` or `/mcp`) with the Bearer token from `"$work/case/tool-token"`. See [tools](docs/tools.md) for Docker internal-network setup and stdio MCP (`discovery-weave mcp`).
+
+### 4. Direct CLI search (optional)
+
+```sh
+discovery-weave search --case "$work/case" --mode hybrid 'When does the bus leave?' \
+  --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
+discovery-weave bates --case "$work/case" DEMO0001
+discovery-weave literal --case "$work/case" --ignore-case 'EAST ENTRANCE'
+discovery-weave read --case "$work/case" PASSAGE_ID --before 1 --after 1
+```
 
 ## Choose a search route
 
 | Need | Use |
 |---|---|
-| Words, case-insensitive/exact phrases, Bates lookups, or document browsing | Python, CLI, OpenAPI HTTP, or MCP (`discovery-weave mcp`); base install works offline with zero ML dependencies. |
-| Semantic or hybrid search with built-in CPU encoder | Install `.[semantic]`, run `discovery-weave model install "$MODEL_DIR"`, then `embed --model-dir "$MODEL_DIR"`. See [semantic setup](docs/semantic.md). |
-| Semantic search using your existing Ollama / vLLM / llama.cpp embedding server | Pass `--embed-url http://127.0.0.1:11434/v1 --embed-model YOUR_MODEL` (resumable with `--checkpoint`). See [semantic setup](docs/semantic.md). |
-| An assistant (Open WebUI, vLLM/Ollama client, or MCP host) | Use `discovery-weave serve` (OpenAPI `/openapi.json` + MCP `/mcp` with Bearer auth) or `discovery-weave mcp` (stdio). See [tools](docs/tools.md). |
-| Another delivery, coverage gaps, or large productions | Use `--profile large` and inspect `report --list-gaps`. Follow the [operator guide](docs/operator.md). |
+| Connect Open WebUI, Ollama, vLLM, or any MCP/OpenAPI client | `discovery-weave serve` (OpenAPI `/openapi.json` + MCP `/mcp`), `discovery-weave mcp` (stdio), or `examples/ask_local.py`. See [tools](docs/tools.md). |
+| Semantic + hybrid search via your local embedding server | Pass `--embed-url` + `--embed-model` to `ingest`, `embed`, `search`, `serve`, `mcp`, or `ask_local.py`. See [semantic setup](docs/semantic.md). |
+| Semantic + hybrid search via the built-in CPU encoder | Install `.[semantic]`, run `discovery-weave model install "$MODEL_DIR"`, and pass `--model-dir "$MODEL_DIR"`. See [semantic setup](docs/semantic.md). |
+| Exact wording, Bates lookups, or keyword search (no ML needed) | Base install works offline with zero ML dependencies (`search`, `literal --ignore-case`, `bates`, `document`). |
+| Larger productions or coverage audits | Add `--profile large` to `ingest`/`add`, and inspect `discovery-weave report --list-gaps`. See the [operator guide](docs/operator.md). |
 
 For real work, use an access-controlled, read-only input folder whose **entire contents** are approved for the same audience. An unlisted loose file beside a DAT is still a file in scope. Do not include excluded natives, an unredacted version, internal notes or alternate OCR and expect the load file to hide them. Header-only, metadata-only, missing text, and a ranked miss are not findings about what happened. Never submit real or redacted discovery to this project or a hosted coding agent.
 
