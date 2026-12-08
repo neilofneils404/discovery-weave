@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 220" width="820" height="220" role="img" aria-label="Discovery Weave">
+  <title>Discovery Weave</title>
+  <rect width="820" height="220" rx="22" fill="#fcf3e6"/>
+  <g transform="translate(102, 54)">
+    <rect x="39" y="0" width="26" height="35" fill="#153448"/>
+    <rect x="0" y="35" width="65" height="25" fill="#c65024"/>
+    <rect x="65" y="22" width="30" height="47" fill="#2b7773"/>
+    <rect x="14" y="60" width="25" height="52" fill="#153448"/>
+    <rect x="39" y="69" width="73" height="25" fill="#e16b33"/>
+  </g>
+  <text x="252" y="132" fill="#122737" font-family="Georgia, 'Liberation Serif', 'Times New Roman', serif" font-size="60" font-weight="700" letter-spacing="-0.4">Discovery Weave</text>
+</svg>

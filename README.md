@@ -1,4 +1,6 @@
-# Discovery Weave
+<p align="center">
+  <img src="assets/logo.svg" alt="Discovery Weave" width="480">
+</p>
 
 **Give your local AI the tools to search discovery, follow leads, and explain what it found with citations.**
 
@@ -7,6 +9,10 @@ Keep the local LLM and front end you already run (Ollama, vLLM, llama.cpp, Open 
 > Ask questions a plain keyword box can't answer—*"What do the records say about this witness or company, what changed after the supplemental production, and which files still have unextracted pages?"*—and get an answer grounded in the exact production, document, Bates range, timestamp, or passage you can reopen and verify.
 
 **Linux · Python 3.11+ · MIT · zero cloud fallbacks.** Handles loose files, timecoded transcripts (`.srt`/`.vtt`), row-grouped spreadsheets (`CSV`/`TSV`/`XLSX`), native PDFs, HTML, EML, DOCX, and productions with DAT/OPT load files. Add new productions anytime without uploading the case or rebuilding earlier deliveries. Use `--profile large` for heavier productions (up to 128 MiB per file, 2,000 PDF pages, 4 GiB cumulative reads per delivery). See [format support and limits](docs/operator.md#format-and-size-limits-in-this-release) before importing.
+
+<p align="center">
+  <img src="assets/how-it-works.jpg" alt="How Discovery Weave works: 1. Ask in plain English, 2. Your local AI searches by meaning and exact wording and brings related records together, 3. Review cited excerpts and check the original file separately. A search can miss records; no match does not mean it didn't happen." width="760">
+</p>
 
 ## Quickstart: index discovery and wire up your local AI
 
