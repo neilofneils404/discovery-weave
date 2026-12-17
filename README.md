@@ -4,6 +4,8 @@
 
 **Give your local AI the tools to search discovery, follow leads, and explain what it found with citations.**
 
+**Using Open WebUI in your office?** Try [Weave Reader](docs/office-assistant.md), an optional assistant for a dedicated, locally hosted workspace. Reviewers can ask what arrived, compare a supplement and reopen cited passages from a saved chat. The [single-file tool](examples/openwebui_tool.py) rechecks access for each lookup. Start with the fictional rehearsal and verify your own model, source cards and denied-access cases before relying on the integration.
+
 Keep the local LLM and front end you already run (Ollama, vLLM, llama.cpp, Open WebUI, or any MCP/OpenAPI client). Discovery Weave indexes an approved folder of discovery locally into a private SQLite database (`case.sqlite3`) and gives your model strictly read-only tools to search by **meaning or exact wording**, look up Bates numbers, browse surrounding passages, inspect what failed to extract, and show you the exact passage behind every answer.
 
 > Ask questions a plain keyword box can't answer—*"What do the records say about this witness or company, what changed after the supplemental production, and which files still have unextracted pages?"*—and get an answer grounded in the exact production, document, Bates range, timestamp, or passage you can reopen and verify.
