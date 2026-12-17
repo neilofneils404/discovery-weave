@@ -10,6 +10,8 @@ Keep the local LLM and front end you already run (Ollama, vLLM, llama.cpp, Open 
 
 **Linux · Python 3.11+ · MIT · zero cloud fallbacks.** Handles loose files, timecoded transcripts (`.srt`/`.vtt`), row-grouped spreadsheets (`CSV`/`TSV`/`XLSX`), native PDFs, HTML, EML, DOCX, and productions with DAT/OPT load files. Add new productions anytime without uploading the case or rebuilding earlier deliveries. Use `--profile large` for heavier productions (up to 128 MiB per file, 2,000 PDF pages, 4 GiB cumulative reads per delivery). See [format support and limits](docs/operator.md#format-and-size-limits-in-this-release) before importing.
 
+**How much fits?** Standard accepts at most 250,000 passages per import. Large accepts at most 1,000,000. Other limits may apply first. One document with ten page images and a text sidecar can consume twelve catalog records. See [sizing examples and the local benchmark](docs/capacity.md) before planning a deployment.
+
 <p align="center">
   <img src="assets/how-it-works.jpg" alt="How Discovery Weave works: 1. Ask in plain English, 2. Your local AI searches by meaning and exact wording and brings related records together, 3. Review cited excerpts and check the original file separately. A search can miss records; no match does not mean it didn't happen." width="760">
 </p>
