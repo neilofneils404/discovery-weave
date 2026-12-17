@@ -159,7 +159,19 @@ def _resolve_cli_dialect(args, root: Path):
     return resolve_dialect(dialect=args.dialect)
 
 
-def _format_report(status: dict, gaps: list[dict] | None = None) -> str:
+_GAP_STATUSES = (
+    "partial",
+    "metadata_only",
+    "unsupported",
+    "held",
+    "failed",
+    "headers_only",
+)
+_GAP_PAGE_SIZE = 50
+
+
+def _format_report(report: dict) -> str:
+    status = report["status"]
     vc = status["vector_coverage"]
     eligible = vc["eligible_passages"]
     embedded = vc["embedded_passages"]
@@ -205,11 +217,12 @@ def _format_report(status: dict, gaps: list[dict] | None = None) -> str:
                 "  - Unsupported formats: "
                 + ", ".join(f".{fmt}={cnt}" for fmt, cnt in unsupported.items())
             )
-    if gaps is not None:
-        lines.append(f"Incomplete/unsupported documents (showing up to {len(gaps)}):")
-        if not gaps:
-            lines.append("  (none)")
-        for g in gaps:
+    if "gaps" in report:
+        page = report["gap_page"]
+        start = page["offset"]
+        shown = f"{start + 1}-{start + page['returned']}" if page["returned"] else "0"
+        lines.append(f"Incomplete/unsupported documents ({shown} of {page['total']})")
+        for g in report["gaps"]:
             bates = (
                 f" [{g['bates_start']}..{g['bates_end']}]"
                 if g.get("bates_start")
@@ -234,6 +247,8 @@ def _format_report(status: dict, gaps: list[dict] | None = None) -> str:
             lines.append(
                 f"  - [{g['production']}] {g['status']}: {g['title']}{bates} ({g['document_id']}){detail_text}"
             )
+        if page["next_offset"] is not None:
+            lines.append(f"Continue with --list-gaps --offset {page['next_offset']}")
     return "\n".join(lines)
 
 
@@ -371,7 +386,16 @@ def parse(argv):
             c.add_argument("--limit", type=int, default=20)
         if name == "report":
             c.add_argument("--json", action="store_true")
-            c.add_argument("--list-gaps", action="store_true")
+            c.add_argument(
+                "--list-gaps",
+                action="store_true",
+                help=f"include up to {_GAP_PAGE_SIZE} incomplete or unsupported documents",
+            )
+            c.add_argument(
+                "--offset",
+                type=int,
+                help="skip this many documents in the gap list (requires --list-gaps)",
+            )
         if name == "serve":
             c.add_argument(
                 "--port", type=int, default=8765, help="server port, default 8765"
@@ -550,23 +574,35 @@ def run(args):
         if cmd == "status":
             return store.status()
         if cmd == "report":
+            if args.offset is not None and not args.list_gaps:
+                raise Usage("report_offset_requires_list_gaps")
+            offset = args.offset or 0
+            if not 0 <= offset < 2**63:
+                raise Usage("invalid_gap_offset")
             status = store.status()
-            gaps = None
+            out = {"status": status}
             if args.list_gaps:
+                counts = status["by_status"]
+                total = sum(counts.get(s, 0) for s in _GAP_STATUSES)
                 gaps = []
-                for gap_status in (
-                    "partial",
-                    "metadata_only",
-                    "unsupported",
-                    "held",
-                    "failed",
-                ):
-                    if len(gaps) >= 50:
+                # Translate the global offset to each status's stable document order.
+                skip = offset
+                for gap_status in _GAP_STATUSES:
+                    if len(gaps) >= _GAP_PAGE_SIZE:
                         break
+                    count = counts.get(gap_status, 0)
+                    if skip >= count:
+                        skip -= count
+                        continue
                     batch = store.documents(
-                        status=gap_status, limit=50 - len(gaps)
-                    )["results"]
-                    for row in batch:
+                        status=gap_status,
+                        limit=_GAP_PAGE_SIZE - len(gaps),
+                        offset=skip,
+                    )
+                    if batch["total_documents"] != count:
+                        raise Usage("gap_counts_changed_repeat_report")
+                    skip = 0
+                    for row in batch["results"]:
                         meta = row.get("metadata") or {}
                         gap = {
                             "document_id": row["document_id"],
@@ -587,12 +623,18 @@ def run(args):
                             if key in meta and meta[key] not in (None, False, 0, ""):
                                 gap[key] = meta[key]
                         gaps.append(gap)
+                end = offset + len(gaps)
+                out["gaps"] = gaps
+                out["gap_page"] = {
+                    "offset": offset,
+                    "returned": len(gaps),
+                    "total": total,
+                    "next_offset": end if end < total else None,
+                    "complete": len(gaps) == total,
+                }
             if args.json:
-                out = {"status": status}
-                if gaps is not None:
-                    out["gaps"] = gaps
                 return out
-            print(_format_report(status, gaps))
+            print(_format_report(out))
             return None
         if cmd == "read":
             result = store.read(

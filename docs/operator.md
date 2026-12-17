@@ -9,9 +9,21 @@ Use Linux and Python 3.11+ with SQLite FTS5. Run as an unprivileged user. Make a
 1. **One-command path:** `discovery-weave ingest --case "$CASE" --production P01 --root "$DELIVERY"` initializes a new private `0700` case directory (or opens an existing one), ingests the approved folder, optionally builds vectors (resumable via `--checkpoint`), and creates an exclusive `0600` `tool-token` if missing.
 2. **Step-by-step path:** Initialize once with `discovery-weave init --case "$CASE"`, then add deliveries one at a time with `discovery-weave add --case "$CASE" --production P01 --root "$DELIVERY"`. Preserve the delivered folder structure and assign a stable production label; do not rename conflicting files into a single flat folder.
 3. For a second production, use a new label, even if filenames or Bates repeat. `discovery-weave add --case "$CASE" --production P02 --root "$SUPPLEMENT" --text-mode path` is appropriate when the ambiguous DAT text column is a sidecar reference. Use `--text-mode inline` only when it contains the actual wording. Do not guess from a filename extension: prose can look like a filename. Use one unambiguous profile per delivery. A malformed or ambiguous schema must not partly publish a delivery.
-4. Inspect coverage with `discovery-weave report --case "$CASE" --list-gaps` (or `--json`) and `status`. Gap listings surface fixed, content-free diagnostics (`reason`, `opt_unresolved`, `opt_missing_images`, `native_missing`, `pages_without_native_text`, `pages_failed`). Search by production, custodian, or document ID (`--production`, `--custodian`, `--document-id`) and open material passages with context (`read PASSAGE_ID --before 1 --after 1`) or sequentially (`document DOCUMENT_ID`). Distinguish supplied OCR, native text and catalog metadata. A document-level sidecar does not establish which image page contains a sentence; a Bates range is not a page citation.
+4. Inspect coverage with `discovery-weave report --case "$CASE" --list-gaps` (or `--json`) and `status`. Gap listings include private titles, identifiers and fixed diagnostic fields (`reason`, `opt_unresolved`, `opt_missing_images`, `native_missing`, `pages_without_native_text`, `pages_failed`). Search by production, custodian, or document ID (`--production`, `--custodian`, `--document-id`) and open material passages with context (`read PASSAGE_ID --before 1 --after 1`) or sequentially (`document DOCUMENT_ID`). Distinguish supplied OCR, native text and catalog metadata. A document-level sidecar does not establish which image page contains a sentence; a Bates range is not a page citation.
 5. An unchanged replay with the same label and stable identity is a no-op. An explicitly supplied shorter correction replaces the former passages for that occurrence. Omitted documents survive an additive update. Don't use a changed or incomplete folder as a silent whole-production replacement. A citation to removed text is no longer current; do not substitute a different passage under its ID.
 6. For meaning-based search, pass `--model-dir` (built-in CPU encoder) or `--embed-url` + `--embed-model` (local Ollama/vLLM/llama.cpp `/v1/embeddings` server) to `ingest`, `add`, or `embed --checkpoint 16`. Inspect vector coverage before treating a semantic miss as meaningful; do not mix encoders in one vector space. No chat model is required to build either index.
+
+### Page through extraction gaps
+
+```sh
+discovery-weave report --case "$CASE" --list-gaps
+# If the first page shows more entries, follow its suggested offset.
+discovery-weave report --case "$CASE" --list-gaps --offset 50 --json
+```
+
+Each page holds up to 50 records, grouped by status in this order — partial, metadata only, unsupported, held, failed, then headers only. JSON keeps the `gaps` array and adds `gap_page` with `total`, `offset`, `returned`, `next_offset` and `complete`. Start at zero and follow `next_offset` until it is null. `complete` means one page contains the whole list. A final page of a longer list still has `complete: false`. Keep the case unchanged while paging. Restart at zero if the case changes. Keep all listings private. Check vector coverage separately.
+
+### Intake details
 
 Intake works natively on Linux overlay filesystems (such as Docker container layers) by verifying Linux mount IDs (`mnt_id`) alongside device numbers while still blocking true mount crossings, symlinks, FIFOs, sockets, and devices.
 
@@ -50,9 +62,15 @@ Use `--profile standard` (default) for bounded deliveries or `--profile large` f
 |---|---:|---:|
 | Directory entries | 25,000 | 250,000 |
 | Cumulative source reads | 256 MiB | 4 GiB |
-| Single non-control file | 16 MiB | 128 MiB |
+| Single source file, including each control file | 16 MiB | 128 MiB |
 | PDF pages / timeout / child RAM | 400 pages / 12s / 512 MiB | 2,000 pages / 60s / 1 GiB |
-| Control rows / documents | 50,000 | 250,000 |
+| Combined control files | 32 MiB | 256 MiB |
+| Combined control data rows | 50,000 | 250,000 |
+| Physical non-control files plus logical DAT rows | 50,000 | 250,000 |
+| Extracted characters across passages | 134,217,728 | 1,073,741,824 |
+| Passages | 250,000 | 1,000,000 |
+
+These are simultaneous limits per intake. The standard DAT parser also counts the header against 50,000 rows in an individual DAT. See [capacity planning](capacity.md) for examples, additional format limits, benchmark instructions and the distinction between one delivery and the cumulative case.
 
 | Input | Searchable material and important limits |
 |---|---|
