@@ -59,6 +59,8 @@ A Bates or `documents` result is a catalogue match, not a page quotation. It giv
 
 ## Open WebUI or another front end
 
+For a dedicated Open WebUI pilot, use the [Weave Reader walkthrough](office-assistant.md). Its native tool adds session, chat ownership and grant checks plus numeric source cards. Choose one integration path. A second generic connector to the same service would be outside those checks.
+
 The same OpenAPI schema or Streamable HTTP `/mcp` endpoint is suitable for a server-side adapter or Open WebUI connector that supplies the bearer token and resolves user case authorization before dispatch. Keep credentials and case binding **outside** the model's arguments. Map each returned passage ID, title, production, locator and exact text to a source card or detail view. Test wrong-user and revoked-access cases. A saved chat can retain previously delivered evidence.
 
 For a **single-user fictional rehearsal**, first run the API smoke from the same network namespace as the Open WebUI backend. In Open WebUI Settings → External Tools (or Connections), choose OpenAPI or MCP (Streamable HTTP), point to the server URL (`http://127.0.0.1:8765` on host network, or `http://discovery-weave:8765/mcp` on an internal Docker network), provide the case-specific Bearer token, and restrict access to the intended test user. Do not enable cookie forwarding or make schema/search public. Current upstream instructions: [Open WebUI tool server integration](https://docs.openwebui.com/features/extensibility/plugin/tools/openapi-servers/open-webui/). Menu labels vary by version. This procedure is not a tested multi-user ACL installation.
