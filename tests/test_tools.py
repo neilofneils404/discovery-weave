@@ -92,6 +92,21 @@ class ToolRouteTests(unittest.TestCase):
             self.request("/v1/read", {"passage_id": "not-current"})[0], 404
         )
 
+    def test_query_limits_match_the_store_for_openapi_and_mcp(self):
+        from discovery_weave.mcp import tool_definitions
+        from discovery_weave.store import MAX_QUERY_CHARS
+
+        paths = self.request("/openapi.json")[1]["paths"]
+        mcp = {t["name"]: t["inputSchema"] for t in tool_definitions()}
+        for name, field in (("search", "query"), ("literal", "phrase"), ("bates", "identifier")):
+            path = "/v1/" + name
+            schema = paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+            self.assertEqual(schema["properties"][field]["maxLength"], MAX_QUERY_CHARS)
+            self.assertEqual(mcp["weave_" + name], schema)
+            self.assertEqual(self.request(path, {field: "a" * (MAX_QUERY_CHARS + 1)})[0], 400)
+        self.assertEqual(self.store.requests, [])
+        self.assertEqual(self.request("/v1/search", {"query": "a" * MAX_QUERY_CHARS})[0], 200)
+
     def test_no_dispatch_on_bad_token_scope_or_browser(self):
         for status, path, body, opts in [
             (401, "/v1/search", {"query": "match"}, {"authorized": False}),

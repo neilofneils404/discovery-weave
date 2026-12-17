@@ -412,7 +412,7 @@ def _profile(db: sqlite3.Connection) -> tuple[str | None, int | None]:
 
 
 def _missing(
-    db: sqlite3.Connection, did: str | None = None
+    db: sqlite3.Connection, did: str | None = None, *, after: int = -1
 ) -> Iterator[tuple[int, str]]:
     # Keyset pages: never depend on a live cursor over the vector table while
     # changing it, and never materialize all text for a whole-case backfill.
@@ -420,21 +420,22 @@ def _missing(
     params = (did,) if did is not None else ()
     # Both keys have an index in their respective scope. Positions start at 0.
     page_key = "p.position" if did is not None else "p.rid"
-    last = -1
     while True:
+        # CROSS JOIN keeps SQLite on the ordered passage keys first. Starting
+        # with FTS5 can scan and sort the whole case for every small page.
         rows = db.execute(
             f"SELECT p.rid,passage_text.text,{page_key} FROM passages p "
-            f"JOIN passage_text ON passage_text.rowid=p.rid WHERE {page_key}>? AND p.eligible=1 "
+            f"CROSS JOIN passage_text ON passage_text.rowid=p.rid WHERE {page_key}>? AND p.eligible=1 "
             "AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.rid=p.rid)"
             + scope
             + f" ORDER BY {page_key} LIMIT ?",
-            (last, *params, ENCODE_BATCH_SIZE),
+            (after, *params, ENCODE_BATCH_SIZE),
         ).fetchall()
         for rid, text, _ in rows:
             yield rid, text
         if len(rows) < ENCODE_BATCH_SIZE:
             return
-        last = rows[-1][2]
+        after = rows[-1][2]
 
 
 class _VectorWriter:
@@ -449,17 +450,16 @@ class _VectorWriter:
         self.added = self.batches = 0
 
     def add_missing(
-        self, did: str | None = None, *, max_batches: int | None = None
-    ) -> bool:
-        hit_limit = False
-        for row in _missing(self.db, did):
+        self, did: str | None = None, *, max_batches: int | None = None, after: int = -1
+    ) -> int | None:
+        """Return the last rid at a whole-case checkpoint, or None at exhaustion."""
+        for row in _missing(self.db, did, after=after):
             self.pending.append(row)
             if len(self.pending) == ENCODE_BATCH_SIZE:
                 self.flush()
                 if max_batches is not None and self.batches >= max_batches:
-                    hit_limit = True
-                    break
-        return hit_limit
+                    return row[0]
+        return None
 
     def flush(self) -> None:
         if not self.pending:
@@ -758,7 +758,8 @@ class CaseIndex:
 
         With checkpoint_batches=0 (default), runs as one atomic transaction.
         With checkpoint_batches>0, commits after each checkpoint window so long
-        runs can be resumed safely after interruption.
+        runs can be resumed safely after interruption. Serialize writers: a
+        correction can change the progress total and require another scan.
         """
         self._writable()
         if type(checkpoint_batches) is not int or checkpoint_batches < 0:
@@ -775,21 +776,35 @@ class CaseIndex:
         with _transaction(self._db):
             initial_missing = _coverage(self._db, None)["missing_passages"]
         total_added = total_batches = 0
+        # A fresh invocation starts from the beginning, including after a crash.
+        # Only carry a cursor from a successfully committed checkpoint.
+        after = -1
+        retried = False
         while True:
             with _transaction(self._db, write=True):
                 writer = _VectorWriter(self._db, encoder)
-                hit_limit = writer.add_missing(max_batches=checkpoint_batches)
-                if not hit_limit:
+                next_rid = writer.add_missing(max_batches=checkpoint_batches, after=after)
+                if next_rid is None:
                     writer.flush()
             total_added += writer.added
             total_batches += writer.batches
             if on_progress is not None and writer.added:
                 on_progress(total_added, initial_missing)
-            if not hit_limit or writer.added == 0:
-                break
-        with _transaction(self._db):
-            coverage = _coverage(self._db, None)
-        return {"added": total_added, "batches": total_batches, **coverage}
+            if next_rid is not None:
+                after = next_rid
+                continue
+            with _transaction(self._db):
+                coverage = _coverage(self._db, None)
+            if not coverage["missing_passages"]:
+                return {"added": total_added, "batches": total_batches, **coverage}
+            # A correction between commits can reuse an earlier rid. Revisit
+            # holes once, then flag incomplete coverage to the operator.
+            if retried:
+                raise VectorError(
+                    "Incomplete vector coverage. Check the index and retry with one writer."
+                )
+            after = -1
+            retried = True
 
     def search(
         self,
