@@ -40,7 +40,7 @@ The [benchmark](../scripts/benchmark.py) imports short CSV rows, writes artifici
 
 ### Example run on one workstation
 
-Linux on WSL2, memory-backed temporary storage, Intel Core Ultra 5 235H, Python 3.14.4, SQLite 3.46.1, NumPy 2.5.4. Each row represents an independent import and one reader. Times are medians of five warm searches for the same match after one warmup per mode.
+The benchmark used Linux, memory-backed temporary storage and NumPy with one BLAS thread. Each row represents an independent import and one reader. Times are medians of five warm searches for the same match after one warmup per mode.
 
 | Passages | Database MiB | Text import | Numeric backfill | Semantic search | Hybrid search |
 |---:|---:|---:|---:|---:|---:|
