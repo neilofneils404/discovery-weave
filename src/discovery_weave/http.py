@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing, nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import os
@@ -10,6 +11,8 @@ import sqlite3
 import stat
 import threading
 from typing import cast
+
+from .store import MAX_QUERY_CHARS
 
 # Keep operator paths and raw load-file metadata out of the model-facing API.
 CATALOG_FIELDS = (
@@ -84,6 +87,7 @@ def schema():
             else {field: {"type": "string", "minLength": 1, "maxLength": 8192}}
         )
         if name in ("search", "literal", "bates"):
+            props[field]["maxLength"] = MAX_QUERY_CHARS
             props.update(
                 limit={"type": "integer", "minimum": 1, "maximum": 40, "default": 8},
                 production={"type": "string", "maxLength": 200},
@@ -334,22 +338,6 @@ class _Server(HTTPServer):
 class _ThreadedServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, server_address, handler_cls, store_factory):
-        self._store_factory = store_factory
-        self._local = threading.local()
-        self._stores: list = []
-        self._stores_lock = threading.Lock()
-        super().__init__(server_address, handler_cls)
-
-    def get_store(self):
-        store = getattr(self._local, "store", None)
-        if store is None:
-            store = self._store_factory()
-            with self._stores_lock:
-                self._stores.append(store)
-            self._local.store = store
-        return store
-
     def get_request(self):
         request, address = super().get_request()
         request.settimeout(8)
@@ -357,19 +345,6 @@ class _ThreadedServer(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         pass
-
-    def server_close(self):
-        try:
-            super().server_close()
-        finally:
-            with self._stores_lock:
-                stores = list(self._stores)
-                self._stores.clear()
-            for s in stores:
-                try:
-                    s.close()
-                except Exception:
-                    pass
 
 
 def make_server(
@@ -399,6 +374,13 @@ def make_server(
         if (store_factory is not None and encoder is not None)
         else encoder
     )
+
+    def active_store():
+        # SQLite readers must close on the worker that opened them, even on
+        # dispatch errors. The single-threaded caller retains its own store.
+        if store_factory is None:
+            return nullcontext(store)
+        return closing(store_factory())
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "DiscoveryWeave"
@@ -462,11 +444,6 @@ def make_server(
                 return False
             return True
 
-        def _active_store(self):
-            if hasattr(self.server, "get_store"):
-                return cast(_ThreadedServer, self.server).get_store()
-            return store
-
         def do_GET(self):
             if not self.authorized():
                 return
@@ -502,16 +479,16 @@ def make_server(
                 from .mcp import handle_rpc
 
                 try:
-                    reply = handle_rpc(self._active_store(), active_encoder, body)
+                    with active_store() as reader:
+                        reply = handle_rpc(reader, active_encoder, body)
                 except (OSError, RuntimeError, sqlite3.Error):
                     return self.answer(503, {"error": "retrieval_unavailable"})
                 if reply is None:
                     return self.answer(202, None)
                 return self.answer(200, reply)
             try:
-                result = dispatch(
-                    self._active_store(), self.path[4:], body, active_encoder
-                )
+                with active_store() as reader:
+                    result = dispatch(reader, self.path[4:], body, active_encoder)
             except (ValueError, TypeError, RecursionError):
                 return self.answer(
                     400, {"error": "invalid_request_or_unavailable_mode"}
@@ -524,7 +501,7 @@ def make_server(
             )
 
     if store_factory is not None:
-        return _ThreadedServer((host, port), Handler, store_factory)
+        return _ThreadedServer((host, port), Handler)
     return _Server((host, port), Handler)
 
 

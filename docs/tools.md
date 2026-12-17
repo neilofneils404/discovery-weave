@@ -15,7 +15,9 @@ discovery-weave serve --case "$CASE" --port 8765 --model-dir "$MODEL_DIR"
 
 > **Token note:** If you initialized or updated the case with `discovery-weave ingest`, your private `"$CASE/tool-token"` already exists—do **not** rerun `keygen` (it is exclusive and refuses to overwrite an existing token). Only run `discovery-weave keygen --case "$CASE"` once if you created the case manually with `init` + `add` or passed `ingest --no-keygen`.
 
-By default, `serve` binds **only** to `127.0.0.1` using a threaded server with read-only per-thread SQLite connections. The static OpenAPI contract is at `GET /openapi.json` and the Streamable HTTP MCP endpoint is at `POST /mcp`. Requests (including schema discovery) require `Authorization: Bearer <case token>` and reject browser `Origin` headers.
+By default, `serve` binds **only** to `127.0.0.1` using a threaded server. Each tool request that needs the database opens a read-only SQLite connection and closes it on the same worker after dispatch, including on errors. The shared encoder processes one encoding call at a time. The static OpenAPI contract is at `GET /openapi.json` and the Streamable HTTP MCP endpoint is at `POST /mcp`. Requests (including schema discovery) require `Authorization: Bearer <case token>` and reject browser `Origin` headers.
+
+The search, literal and Bates inputs accept up to 4,096 characters each, subject to the 32,768-byte HTTP body limit. Ranked search returns eight passages by default and up to 40 per tool call. It has no next page. For exact wording, follow the literal tool's `next_offset` and check scan completion. [Capacity planning](capacity.md) explains the storage and ranking costs.
 
 All operations are strictly read-only and scoped to the single launched case (raw source paths and internal load-file `metadata` are omitted from model responses):
 
