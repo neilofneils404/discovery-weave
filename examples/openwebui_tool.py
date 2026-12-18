@@ -1,7 +1,7 @@
 """
 title: Discovery Weave
 description: Read-only discovery assistant for one dedicated local workspace.
-version: 0.1.0
+version: 0.2.0
 """
 
 import asyncio
@@ -17,6 +17,7 @@ _TOOL = "discovery_weave"
 _PORT = 8765
 _TOKEN = "/run/secrets/weave_tool_token"
 _LIMIT = 4
+_RANKED = 10  # Keep the same candidate window across calls, even on the last page.
 _MAX_BYTES = 512 * 1024
 _DENIED = '{"error":"Access unavailable. Stop without drawing a conclusion."}'
 _FAILURE = '{"error":"Lookup unavailable. Do not treat this as a negative finding."}'
@@ -249,16 +250,28 @@ def _passage(row, numbers):
     return excerpt, event
 
 
-def _results(operation, data, payload, numbers):
+def _results(operation, data, payload, numbers, *, offset=0):
     if operation == "status":
         return _overview(data), []
     if operation == "search":
-        if data["effective_mode"] != "hybrid":
+        if data["effective_mode"] != payload["mode"]:
             raise ValueError()
-        result = {"scope": "Ranked matches only", "coverage": _coverage(data)}
+        result = {
+            "mode": data["effective_mode"],
+            "coverage": _coverage(data),
+        }
         if result["coverage"]["missing_passages"]:
             result["warning"] = "Some passages lack vectors. Semantic coverage is incomplete."
-        rows = data["results"]
+        ranked = data["results"]
+        if not isinstance(ranked, list) or len(ranked) > _RANKED:
+            raise ValueError()
+        end = offset + _LIMIT
+        rows = ranked[offset:end]
+        result.update(
+            scope="Top ten ranked matches only. A missing hit cannot establish absence.",
+            offset=offset,
+            next_offset=end if end < len(ranked) else None,
+        )
     elif operation == "literal":
         if data["scan_complete"] is not True:
             raise ValueError()
@@ -296,7 +309,7 @@ def _valid(value, limit=4096):
 
 
 class Tools:
-    async def _run(self, operation, payload, user, request, metadata, tool_id, emit):
+    async def _run(self, operation, payload, user, request, metadata, tool_id, emit, *, offset=0):
         async def allowed():
             return await _permitted(user, request, metadata, tool_id, _MODEL, _TOOL)
 
@@ -307,7 +320,7 @@ class Tools:
             if not await allowed():
                 return _DENIED
             numbers = metadata.setdefault("citation_source_ids", {})
-            result, events = _results(operation, data, payload, numbers)
+            result, events = _results(operation, data, payload, numbers, offset=offset)
             output = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
             if len(output) > 32000:
                 return _FAILURE
@@ -339,23 +352,34 @@ class Tools:
         self,
         query: str,
         production: str = "",
+        mode: str = "semantic",
+        offset: int = 0,
         __user__=None,
         __request__=None,
         __metadata__=None,
         __id__=None,
         __event_emitter__=None,
     ) -> str:
-        """Search by meaning and keywords. Returns up to four current passages.
+        """Find up to four passages. Compare their context before drawing conclusions.
         :param query: A short natural-language question.
         :param production: Optional exact delivery label from the overview.
+        :param mode: Use semantic for concepts or paraphrases, hybrid for names or identifiers.
+        :param offset: Start at 0. Use next_offset with identical arguments for more matches.
         """
-        if not _valid(query) or (production != "" and not _valid(production, 200)):
+        if (
+            mode not in ("semantic", "hybrid")
+            or type(offset) is not int
+            or offset not in range(0, _RANKED, _LIMIT)
+            or not _valid(query)
+            or (production != "" and not _valid(production, 200))
+        ):
             return _FAILURE
-        payload = {"query": query, "mode": "hybrid", "limit": _LIMIT}
+        payload = {"query": query, "mode": mode, "limit": _RANKED}
         if production:
             payload["production"] = production
         return await self._run(
-            "search", payload, __user__, __request__, __metadata__, __id__, __event_emitter__
+            "search", payload, __user__, __request__, __metadata__, __id__, __event_emitter__,
+            offset=offset,
         )
 
     async def weave_exact(
@@ -368,7 +392,7 @@ class Tools:
         __id__=None,
         __event_emitter__=None,
     ) -> str:
-        """Find a case-insensitive literal phrase within indexed passages.
+        """Find a case-insensitive literal phrase across all indexed deliveries in this case.
         :param phrase: Exact wording to locate.
         :param offset: Use next_offset to continue a previous scan.
         """

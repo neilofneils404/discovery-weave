@@ -20,91 +20,99 @@ Keep the local LLM and front end you already run (Ollama, vLLM, llama.cpp, Open 
 
 ## Quickstart: index discovery and wire up your local AI
 
-### 1. Install and run the offline self-check
+### 1. Prepare a Linux environment
 
-```sh
+Use **one Bash session** for these steps. You can test search and citations before connecting a chat model.
+
+```bash
 git clone https://github.com/neilofneils404/discovery-weave.git
 cd discovery-weave
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install '.[pdf]'          # add ',semantic' if using the built-in CPU encoder
+```
+
+Choose **one** encoder. The Bash array `encoder` keeps the same settings for indexing, search and chat.
+
+**A. Built-in CPU encoder** for Linux x86-64 with AVX2. Setup downloads the [pinned model](docs/semantic.md) once. Search runs offline.
+
+```bash
+python -m pip install '.[pdf,semantic]'
+MODEL_DIR="$HOME/.local/share/discovery-weave/minilm-l6-v2-int8"
+mkdir -p "$(dirname "$MODEL_DIR")"
+discovery-weave model install "$MODEL_DIR"
+discovery-weave model verify "$MODEL_DIR"
+encoder=(--model-dir "$MODEL_DIR")
+```
+
+**B. Existing local embedding server** such as Ollama, vLLM or llama.cpp. Use the endpoint and embedding model you already serve.
+
+```bash
+python -m pip install '.[pdf]'
+encoder=(--embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text)
+```
+
+For keyword, literal and Bates lookup only, install `'.[pdf]'`, set `encoder=()` and skip the semantic and hybrid examples.
+
+### 2. Index two fictional deliveries
+
+Run the offline self-check, then build the observatory demo. The first `ingest` creates the private case and its tool token. The supplement goes into the same case.
+
+```bash
 python scripts/smoke.py
+work=$(mktemp -d)
+demo_case="$work/case"
+discovery-weave demo "$work/input"
+discovery-weave ingest --case "$demo_case" --production FIRST \
+  --root "$work/input/first" "${encoder[@]}"
+discovery-weave ingest --case "$demo_case" --production SUPPLEMENT \
+  --root "$work/input/supplement" --text-mode path "${encoder[@]}"
+discovery-weave report --case "$demo_case" --list-gaps
 ```
 
-### 2. Index a fictional delivery (with semantic search ready)
+Check [extraction gaps](docs/operator.md#page-through-extraction-gaps) and how many eligible passages have vectors. Missing vectors limit meaning-based search.
 
-Generate the invented observatory demo, index both deliveries into one private case directory, and inspect coverage gaps. `ingest` creates the private case directory **and** generates the private `tool-token` automatically—no separate `init` or `keygen` needed.
+### 3. Search and reopen a citation
 
-Pick **one** embedding path if you want meaning-based (`semantic` / `hybrid`) search alongside keyword, literal, and Bates tools:
+Use `--mode semantic` for concepts and `--mode hybrid` when names or IDs in the text matter. Check `effective_mode` for keyword fallback. Use `literal` for exact wording within passages. Adding `--ignore-case` ignores capitalization.
 
-- **Option A — Use your existing Ollama / vLLM / llama.cpp embedding server** (zero extra Python dependencies):
-
-  ```sh
-  work=$(mktemp -d)
-  discovery-weave demo "$work/input"
-
-  discovery-weave ingest --case "$work/case" --production FIRST --root "$work/input/first" \
-    --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
-  discovery-weave ingest --case "$work/case" --production SUPPLEMENT --root "$work/input/supplement" \
-    --text-mode path --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
-  ```
-
-- **Option B — Use the built-in offline CPU encoder** (requires `pip install '.[pdf,semantic]'`):
-
-  ```sh
-  MODEL_DIR="$HOME/.local/share/discovery-weave/minilm-l6-v2-int8"
-  discovery-weave model install "$MODEL_DIR"
-
-  work=$(mktemp -d)
-  discovery-weave demo "$work/input"
-
-  discovery-weave ingest --case "$work/case" --production FIRST --root "$work/input/first" \
-    --model-dir "$MODEL_DIR"
-  discovery-weave ingest --case "$work/case" --production SUPPLEMENT --root "$work/input/supplement" \
-    --text-mode path --model-dir "$MODEL_DIR"
-  ```
-
-*(For keyword/exact/Bates search only, run the same `ingest` commands without `--embed-url` or `--model-dir`; you can backfill vectors anytime later with `discovery-weave embed`.)*
-
-Check what was indexed and what could not be extracted:
-
-```sh
-discovery-weave report --case "$work/case" --list-gaps
+```bash
+discovery-weave search --case "$demo_case" "${encoder[@]}" --mode semantic 'Where should passengers board?'
+discovery-weave search --case "$demo_case" "${encoder[@]}" --mode hybrid 'Paper Moon Observatory shuttle'
+discovery-weave literal --case "$demo_case" --ignore-case 'EAST ENTRANCE'
 ```
 
-### 3. Connect your local AI and inspect citations
+Reopen the first passage of the record for Bates number `DEMO0001`. The correction moves the shuttle from Tuesday at the north gate to Friday at the east entrance.
 
-Your model receives strictly read-only tools (`weave_search`, `weave_literal`, `weave_bates`, `weave_read` with neighbor context, `weave_document`, `weave_documents`, `weave_status`) scoped to `$work/case`.
-
-- **Ask your local tool-capable model directly from the terminal** (works with Ollama, vLLM, llama.cpp, etc.):
-
-  ```sh
-  python examples/ask_local.py --case "$work/case" \
-    --base http://127.0.0.1:11434/v1 --model YOUR_MODEL_ID \
-    --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
-  # (or pass --model-dir "$MODEL_DIR" for Option B; omit both for keyword-only)
-  ```
-
-  Ask: *"When and where does the shuttle leave, and did anything change?"* The tool loop forces the model to cite returned source labels (`[S1]`, `[S2]`) and prints the exact reopened passages behind the answer (Tuesday at the north gate in `FIRST`, updated to Friday at the east entrance in `SUPPLEMENT`).
-
-- **Open WebUI / OpenAPI / Streamable HTTP MCP server** (uses the `tool-token` already created by `ingest`):
-
-  ```sh
-  discovery-weave serve --case "$work/case" --port 8765 \
-    --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
-  ```
-
-  Point Open WebUI (or any OpenAPI/MCP client) at `http://127.0.0.1:8765` (`/openapi.json` or `/mcp`) with the Bearer token from `"$work/case/tool-token"`. See [tools](docs/tools.md) for Docker internal-network setup and stdio MCP (`discovery-weave mcp`).
-
-### 4. Direct CLI search (optional)
-
-```sh
-discovery-weave search --case "$work/case" --mode hybrid 'When does the bus leave?' \
-  --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
-discovery-weave bates --case "$work/case" DEMO0001
-discovery-weave literal --case "$work/case" --ignore-case 'EAST ENTRANCE'
-discovery-weave read --case "$work/case" PASSAGE_ID --before 1 --after 1
+```bash
+passage_id=$(discovery-weave bates --case "$demo_case" DEMO0001 | \
+  python -c 'import json, sys; print(json.load(sys.stdin)["results"][0]["first_passage_id"])')
+discovery-weave read --case "$demo_case" "$passage_id" --before 1 --after 1
 ```
+
+With either encoder, [compare search quality](docs/semantic.md#compare-retrieval-on-fictional-records) before indexing a larger collection. Check how often the supporting passage appears first, within four results or within ten.
+
+```bash
+python scripts/semantic_quality.py "${encoder[@]}"
+```
+
+### 4. Connect a local chat model (optional)
+
+**Terminal.** Replace `YOUR_CHAT_MODEL` with a local model that supports tool calls. Set `--base` to its loopback chat endpoint.
+
+```bash
+python examples/ask_local.py --case "$demo_case" "${encoder[@]}" \
+  --base http://127.0.0.1:11434/v1 --model YOUR_CHAT_MODEL
+```
+
+Ask *“When and where does the shuttle leave, and what changed?”* Both chat examples default to semantic search when an encoder is supplied. The terminal client checks source labels such as `[S1]` and `[S2]` and shows up to 2,400 characters per passage. Check the cited excerpts against both deliveries and review the model’s interpretation yourself.
+
+**Open WebUI, OpenAPI or Streamable HTTP MCP.** For the dedicated assistant, follow the [Weave Reader guide](docs/office-assistant.md). For a direct client, start the read-only server.
+
+```bash
+discovery-weave serve --case "$demo_case" --port 8765 "${encoder[@]}"
+```
+
+Connect from the same network namespace at `http://127.0.0.1:8765` using `/openapi.json` or `/mcp`. Configure the client with the Bearer token from `"$demo_case/tool-token"`. Keep it out of prompts. See [tools](docs/tools.md) for Docker and stdio MCP.
 
 ## Choose a search route
 

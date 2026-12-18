@@ -38,7 +38,7 @@ Use your local secret manager or a protected read-only file mount to give only t
 ## 2. Configure the assistant
 
 1. Use an isolated test instance with authenticated browser sessions and a connected WebUI socket. The reviewed tool requires trusted in-process Python execution, including WebUI's own database and authentication helpers. A sandbox without those interfaces cannot run it. Keep sandbox protections for unrelated tools intact.
-2. In **Workspace → Tools**, create a tool with ID `discovery_weave`. Review and import the complete [Python source](../examples/openwebui_tool.py). Enable it, restrict editing to trusted administrators and grant **Read** only to the intended users or groups. It exposes overview, hybrid search, exact phrase search and passage reopening.
+2. In **Workspace → Tools**, create a tool with ID `discovery_weave`. Review and import the complete [Python source](../examples/openwebui_tool.py). Enable it, restrict editing to trusted administrators and grant **Read** only to the intended users or groups. It exposes overview, semantic and hybrid search, exact phrase search and passage reopening.
 3. In **Workspace → Models**, create **Weave Reader** with ID `weave-reader`. Select an approved local base model. Use native function calling, turn **Citations** on and explicitly turn **Built-in Tools** off. Attach only `discovery_weave` and leave knowledge and other integrations empty. Disable tool search, memory at both site and account level, web access, code execution, voice, image and video generation, file attachments and multiple models. Disable chat and folder sharing and restrict exports. Verify background title, suggestion and summary tasks as well as the primary model route.
 4. Grant the same intended readers explicit **Read** on the preset. Check their base-model access separately. An owner or administrator needs explicit read grants too. The tool checks both resources for a user grant or current group membership, including inherited groups. Wildcards and other principal types on either resource cause denial. Use separate test accounts to check both success and denial.
 5. Set the preset's system instructions using the example below. Start a new saved chat outside any folder. Temporary, shared, automated and folder chats are deliberately excluded. The tool checks the caller, current session, model, assigned tool, chat ownership and grants again before returning results.
@@ -50,7 +50,9 @@ You help reviewers inspect one approved collection. Use the tools for every requ
 
 For an overview call weave_overview. Give delivery labels, catalog record and passage counts, extraction problems and missing vectors. Explain the distinction between records and unique documents. These are inventory facts and need no passage citation.
 
-For factual questions use weave_search. Compare deliveries by searching each relevant label separately. Use weave_exact for wording and follow next_offset when needed. Use weave_read with a current passage_id to verify a quote or inspect neighboring text. Never invent a passage ID.
+For a concept or paraphrase call weave_search with mode semantic. For names or identifiers in the text try mode hybrid. Compare deliveries by searching each relevant label separately. Look for corrections and conflicting accounts. If the first matches are inconclusive, follow next_offset with the same query, mode and delivery or try a different phrasing. Stop paging when next_offset is null.
+
+Use weave_exact for wording and follow its own next_offset when needed. Use weave_read with a current passage_id to verify a quote or inspect neighboring text. Never invent a passage ID.
 
 Cite each factual claim with the numeric citation returned for its passage in square brackets, for example [1]. Identify the delivery and location. Distinguish original statements from corrections and flag disagreements. Do not treat repeated copies as independent confirmations. A ranked answer is selective. A missing result cannot establish absence.
 
@@ -58,6 +60,14 @@ If access or retrieval fails, stop. Report the limitation without answering from
 ```
 
 These instructions guide a model. They cannot force it to call a tool or verify the meaning of a claim. Check the visible source cards against the answer. The adapter does not provide an original-file viewer, a full review of every document or an output filter for free-form model prose.
+
+### How search works
+
+Version 0.2.0 of the example defaults to semantic search. To upgrade an existing copy, reimport the reviewed tool, check its grants and refresh the preset instructions. Start a new test chat. The standalone CLI and API keep their existing defaults. There is no index migration.
+
+For example, a question about wheelchair access may be answered by a passage describing a ramp. Search by meaning first. For a particular venue name, try hybrid as well. For a quotation, check the literal wording. Open the sources and read around the match before deciding which account it supports.
+
+Each ranked call returns up to four passages. Each continuation reruns the same search against the current index and shows the next group within the top ten. A changed index can shift the order. Restart the search after an update. Only the requested group gets source cards. A null continuation ends this ranked list. Other relevant passages may exist. See the [fictional quality check](semantic.md#compare-retrieval-on-fictional-records) to compare your encoder before connecting a model.
 
 ## 3. Run the acceptance checks
 
@@ -70,7 +80,7 @@ Use only the invented observatory delivery and fresh, independent test accounts.
 | Follow up with “Show the exact wording about the new entrance.” | A new lookup runs in the same chat. The phrase search and passage reader can reopen the supporting text. A document-level text file does not establish a particular image page. |
 | Ask who acknowledged the change. | The model explains the limits of the evidence. It does not infer receipt from the announcement. |
 | Try a nonmember, a different preset, a shared chat and a revoked grant. | Each lookup is blocked. There are no new snippets or cards. Check earlier saved outputs separately. |
-| Rehearse an unavailable service in the disposable demo. | The tool reports an error. An unavailable encoder cannot silently turn a hybrid request into a keyword answer. Confirm the model also stops. |
+| Rehearse an unavailable service in the disposable demo. | The tool reports an error. Neither ranked mode accepts a silent switch to keyword search. Confirm the model also stops. |
 | Restart the isolated demo and try an approved restore into a separate scratch area. | Recheck both current permissions and retrieval, reopen a known passage and confirm denial still works. |
 
 Roll back by disabling the preset and tool, removing the token mount and stopping the disposable service. Handle retained chats and backups under your local retention rules. For a new case, provision separate state, access grants and credentials. Never point an existing chat history at another case.

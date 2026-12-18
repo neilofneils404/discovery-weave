@@ -17,7 +17,10 @@ class NumericFixture:
     identity = "invented"
 
     def encode(self, texts):
-        return [[1.0, 0.0] if "shuttle" in text else [0.0, 1.0] for text in texts]
+        return [
+            [1.0, 0.0] if "shuttle" in text or "coach" in text else [0.0, 1.0]
+            for text in texts
+        ]
 
 
 def record(text):
@@ -103,6 +106,61 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("error", await self.call(self.tool.weave_read, hit["passage_id"]))
         self.assertEqual(self.emit.await_count, before)
 
+    async def test_concept_survives_four_lexical_distractors_in_scoped_search(self):
+        # A perfect semantic match shares no terms with the query. The other
+        # four records match a word but have orthogonal fixture vectors.
+        records = [record("Free coach tickets at reception")]
+        for i in range(4):
+            records.append(dict(record(f"Gallery passes for zone {i}"), key=f"zone-{i}"))
+        self.writer.ingest("C", records, encoder=self.encoder)
+        result = await self.call(self.tool.weave_search, "shuttle passes", "C")
+        self.assertEqual(result["sources"][0]["text"], "Free coach tickets at reception")
+        self.assertEqual(result["mode"], "semantic")
+        self.assertEqual(len(result["sources"]), 4)
+        self.assertEqual({s["production"] for s in result["sources"]}, {"C"})
+        hit = result["sources"][0]
+        self.assertIn(hit, (await self.call(self.tool.weave_read, hit["passage_id"]))["sources"])
+        hybrid = await self.call(self.tool.weave_search, "zone 3", "C", "hybrid")
+        self.assertEqual(hybrid["mode"], "hybrid")
+        self.assertIn("Gallery passes for zone 3", [s["text"] for s in hybrid["sources"]])
+
+    async def test_ranked_continuation_only_emits_requested_cards_and_stops_at_ten(self):
+        self.writer.ingest(
+            "C",
+            [dict(record(f"Shuttle route {i}"), key=str(i)) for i in range(12)],
+            encoder=self.encoder,
+        )
+        for mode in ("semantic", "hybrid"):
+            expected = self.writer.search(
+                "shuttle", production="C", mode=mode, encoder=self.encoder, limit=10,
+            )["results"]
+            hits = []
+            self.emit.reset_mock()
+            for offset, following in ((0, 4), (4, 8), (8, None)):
+                page = await self.call(self.tool.weave_search, "shuttle", "C", mode, offset)
+                self.assertEqual(page["offset"], offset)
+                self.assertEqual(page["next_offset"], following)
+                self.assertEqual(len(page["sources"]), min(4, 10 - offset))
+                hits.extend(page["sources"])
+                self.assertEqual(self.emit.await_count, len(hits))
+            self.assertEqual([s["passage_id"] for s in hits], [s["passage_id"] for s in expected])
+            self.assertEqual(len({s["citation"] for s in hits}), 10)
+        short = await self.call(self.tool.weave_search, "shuttle", "B")
+        self.assertIsNone(short["next_offset"])
+
+    async def test_wrong_search_mode_never_emits_sources(self):
+        for requested, actual in (("semantic", "hybrid"), ("hybrid", "keyword")):
+            with patch.object(self.host, "_post", return_value={
+                "effective_mode": actual,
+                "results": [],
+                "vector_coverage": {
+                    "eligible_passages": 0, "embedded_passages": 0, "missing_passages": 0,
+                },
+            }):
+                result = await self.call(self.tool.weave_search, "shuttle", "", requested)
+                self.assertIn("error", result)
+        self.emit.assert_not_awaited()
+
     async def test_denied_before_network_and_after_lookup(self):
         self.guard.return_value = False
         with patch.object(self.host, "_post") as post:
@@ -152,6 +210,11 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
                 (self.tool.weave_read, ("../fiction",)),
                 (self.tool.weave_exact, ("shuttle", -1)),
                 (self.tool.weave_search, ("x" * 4097,)),
+                (self.tool.weave_search, ("shuttle", "", "keyword")),
+                (self.tool.weave_search, ("shuttle", "", None)),
+                (self.tool.weave_search, ("shuttle", "", "semantic", 12)),
+                (self.tool.weave_search, ("shuttle", "", "semantic", 1)),
+                (self.tool.weave_search, ("shuttle", "", "semantic", False)),
             ):
                 self.assertIn("error", await self.call(method, *args))
             post.assert_not_called()
