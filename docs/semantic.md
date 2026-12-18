@@ -33,6 +33,28 @@ discovery-weave search --case "$CASE" --mode hybrid --embed-url http://127.0.0.1
 
 `OpenAICompatibleEncoder` accepts only plain `http://` URLs targeting `/v1` or `/v1/embeddings` on loopback (`127.0.0.1`, `::1`, `localhost`), or private RFC1918 / single-label Docker service hostnames when `--allow-private-embed-host` is explicitly passed. Public/remote URLs and link-local addresses are refused. Its `identity` binds the model name and protocol so incompatible vectors are never mixed in one index.
 
+## Compare retrieval on fictional records
+
+From the installed checkout, run one of these commands with the encoder you plan to use.
+
+```sh
+python scripts/semantic_quality.py --model-dir "$MODEL_DIR"
+# Or use the same local endpoint and model you intend to use at ingestion.
+python scripts/semantic_quality.py --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text
+```
+
+The [script](../scripts/semantic_quality.py) creates disposable indexes from invented text. It never takes a case path. Each question has a designated supporting passage and a plausible distraction. The second exercise mixes conflicting accounts and corrections into the first collection. The script checks coverage, requested search mode and every returned citation. It prints aggregate counts and the supporting passage's rank for each question in order. A dash means the passage fell outside the first ten.
+
+| What to compare | Why it matters |
+|---|---|
+| First | A reviewer sees the supporting passage immediately. Even the strongest match can describe a different event. |
+| Top 4 | The passage is on the first page in Weave Reader. |
+| Top 10 | A reviewer can reach it by requesting more ranked results. |
+
+For example, the built-in CPU model found 8 of 8 theater passages in the first four semantic results and 5 of 8 with hybrid search in one run. On the harder craft fair questions both modes found 3 of 5 in the first four. A timestamp before a correction can sound more relevant than the correction itself. Open competing sources and check the sequence.
+
+These small illustrations cannot predict performance on a new collection or grade a chat answer. Before a pilot, have reviewers write a separate set of invented questions with known supporting locations, overlapping language, conflicting dates, duplicates and unanswered questions. Test the file formats and passage lengths they expect. Compare the same questions across models. Check extraction gaps and missing vectors first, then score first-page hits, source accuracy, unsupported answers and response time separately.
+
 ## Use it without network
 
 For an initialized case with at least one indexed passage (`CASE` is its operator-selected directory):

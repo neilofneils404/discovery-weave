@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from discovery_weave._extract import CHUNK
 from discovery_weave.cli import _add_encoder_flags, _make_encoder, case_db
 from discovery_weave.http import dispatch, schema
 
@@ -66,8 +67,15 @@ def investigate(store, question, call, encoder=None):
         for v in schema()["paths"].values()
     ]
     allowed = {t["function"]["name"] for t in tools}
+    rules = RULES
+    if encoder is not None:
+        rules += (
+            " Use weave_search with mode semantic for concepts and paraphrases, "
+            "hybrid for names or identifiers. Use weave_literal for specific wording. "
+            "Compare the passages for corrections and conflicting details."
+        )
     messages = [
-        {"role": "system", "content": RULES},
+        {"role": "system", "content": rules},
         {"role": "user", "content": question},
     ]
     labels = {}
@@ -130,6 +138,8 @@ def investigate(store, question, call, encoder=None):
                 "weave_documents",
             ):
                 args["limit"] = min(args.get("limit", 6), 10)
+            if name == "weave_search" and encoder is not None:
+                args.setdefault("mode", "semantic")
             result = dispatch(store, name.removeprefix("weave_"), args, encoder)
             items = []
             catalogue = (
@@ -180,7 +190,7 @@ def investigate(store, question, call, encoder=None):
                         key: row.get(key)
                         for key in ("production", "title", "locator", "passage_id")
                     }
-                    cards[tag]["text"] = row.get("text", "")[:1600]
+                    cards[tag]["text"] = row.get("text", "")[:CHUNK]
                 tag = labels[pid]
                 items.append({"label": tag, **cards[tag]})
             # Uncitable catalog rows and scan completeness are still useful context.
@@ -214,7 +224,11 @@ def investigate(store, question, call, encoder=None):
                             "sources": items,
                             "catalogue": catalogue,
                             "summary": other,
-                            "note": "Catalogue entries identify records, not body evidence. Only labelled passages are excerpts (up to 1600 characters). A Bates lookup offers the first passage, not proof of which page contains the words.",
+                            "note": (
+                                "Catalogue entries identify records. Only labelled passages "
+                                f"are excerpts (up to {CHUNK} characters). A Bates lookup "
+                                "offers the first passage. Verify page references separately."
+                            ),
                         },
                         ensure_ascii=True,
                     ),

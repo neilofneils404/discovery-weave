@@ -137,8 +137,33 @@ class ChatLoopTests(unittest.TestCase):
         cls.client = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.client)
 
+    def test_search_mode_defaults_with_and_without_encoder(self):
+        for encoder, requested, expected in (
+            (None, {}, "keyword"),
+            (object(), {}, "semantic"),
+            (object(), {"mode": "hybrid"}, "hybrid"),
+        ):
+            with self.subTest(expected=expected):
+                def reply(history, tools):
+                    if history[-1]["role"] == "user":
+                        return {"tool_calls": [{
+                            "id": "fiction-1",
+                            "type": "function",
+                            "function": {
+                                "name": "weave_search",
+                                "arguments": json.dumps({"query": "festival", **requested}),
+                            },
+                        }]}
+                    summary = json.loads(history[-1]["content"])["summary"]
+                    self.assertEqual(summary["mode"], expected)
+                    return {"content": "The notice says Sunday [S1]."}
+
+                self.client.investigate(Fiction(), "When does it open?", reply, encoder)
+
     def test_protocol_source_reopens_and_final_links(self):
         store = Fiction()
+        # The evidence can occur at the very end of an extracted passage.
+        store.row["text"] = store.row["text"].rjust(2400, ".")
         seen = []
 
         def response(history, tools):
@@ -164,6 +189,7 @@ class ChatLoopTests(unittest.TestCase):
 
         result = self.client.investigate(store, "When does it open?", response)
         self.assertEqual(result["sources"]["S1"]["locator"], store.row["locator"])
+        self.assertEqual(result["sources"]["S1"]["text"], store.row["text"])
         self.assertTrue(result["evidence_cited"])
         self.assertEqual(seen, ["user", "tool"])
         self.assertEqual(store.requests, ["search", "read"])
